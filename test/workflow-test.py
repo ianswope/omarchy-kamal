@@ -179,3 +179,28 @@ proxy:
         configure(bad)
         assert poll({})["configError"] == "invalid destination name"
     print("ok - missing and unsafe destinations are refused before any server is contacted")
+
+    # --- aliases: ordinary anchors work, expanding and recursive ones do not
+    def read_yml(*texts):
+        paths = []
+        for index, text in enumerate(texts):
+            path = work / f"alias-{index}.yml"
+            path.write_text(text)
+            paths.append(str(path))
+        return json.loads(run("/usr/bin/python3", "-I", str(ROOT / "bin/kamal-read"), "deploy-yml", *paths, timeout=10))
+
+    bomb = "l0: &l0 {k: v}\n" + "".join(
+        f"l{i}: &l{i} {{a: *l{i - 1}, b: *l{i - 1}}}\n" for i in range(1, 26))
+    merges = "m0: &m0 {k: v}\n" + "".join(
+        f"m{i}: &m{i} {{<<: [*m{i - 1}, *m{i - 1}]}}\n" for i in range(1, 26))
+    long_scalar = "s: &s " + "x" * 100000 + "\nservice: [" + ", ".join(["*s"] * 1000) + "]\n"
+    head = "servers: [h]\n"
+    for texts in ((head + bomb, head + bomb), (head + bomb + "service: *l25\n",), (head + merges,),
+                  (head + "r: &r {x: *r}\n",) * 2, (head + long_scalar,)):
+        result = read_yml(*texts)
+        assert not result["ok"] and "expands beyond" in result["error"], result
+    ordinary = read_yml("service: x\nhosts: &hosts [a, b]\nbase: &base {proxy: false}\n"
+                        "servers:\n  web: *hosts\n  jobs: {<<: *base, hosts: *hosts}\n")
+    assert ordinary["ok"] and [r["hosts"] for r in ordinary["roles"]] == [["a", "b"]] * 2, ordinary
+    assert ordinary["roles"][1]["proxied"] is False
+    print("ok - ordinary YAML anchors work; expanding and recursive aliases are refused")

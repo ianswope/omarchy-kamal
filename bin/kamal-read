@@ -41,6 +41,9 @@ LIMITS = {
     "names": 64 * 1024,
 }
 MAX_NAMES = 500
+# What a deploy.yml may amount to once its aliases are followed.
+MAX_YAML_EXPANDED = 1024 * 1024
+MAX_YAML_DEPTH = 50
 NAME_RE = re.compile(r"^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
 
@@ -285,6 +288,28 @@ def deep_merge(base, override):
     return merged
 
 
+def check_expansion(node, path):
+    """Refuse a document that is small on disk and enormous once expanded.
+
+    An alias costs a few bytes in the file and a whole subtree to anything that
+    walks, merges or prints the result, so the byte limit on the read does not
+    bound it. Measured on the parsed nodes, before any object is constructed:
+    ordinary anchors are fine, nested or recursive ones run out of budget.
+    """
+    remaining = MAX_YAML_EXPANDED
+    stack = [(node, 0)]
+    while stack:
+        current, depth = stack.pop()
+        value = current.value
+        remaining -= 1 + len(value)
+        if remaining < 0 or depth > MAX_YAML_DEPTH:
+            fail("%s expands beyond the allowed size or depth" % path)
+        if isinstance(value, list):
+            for child in value:
+                for part in child if isinstance(child, tuple) else (child,):
+                    stack.append((part, depth + 1))
+
+
 def load_yaml(path):
     data, _ = read_bounded(path, LIMITS["deploy-yml"])
     text = decode(data, path)
@@ -293,9 +318,18 @@ def load_yaml(path):
     except ImportError:
         fail("python yaml module not installed (the python-yaml package on Arch)")
     try:
-        # safe_load, never load: a deploy.yml is a config file, but it is still
-        # input, and a full load constructs arbitrary python objects.
-        doc = yaml.safe_load(text)
+        # SafeLoader, never a full load: a deploy.yml is a config file, but it is still
+        # input, and the full loader constructs arbitrary python objects.
+        # The two halves of safe_load, with the size check between them.
+        loader = yaml.SafeLoader(text)
+        try:
+            node = loader.get_single_node()
+            if node is None:
+                fail("%s is not a YAML mapping" % path)
+            check_expansion(node, path)
+            doc = loader.construct_document(node)
+        finally:
+            loader.dispose()
     except Exception:  # noqa: BLE001 - any parse error is reported, not raised
         fail("could not parse %s" % path)
 
