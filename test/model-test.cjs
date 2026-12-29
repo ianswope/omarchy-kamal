@@ -77,3 +77,17 @@ assert.equal(model.health(watchedStatus({...watched,
   health: {...watched.health, ok: false, code: 502}})).level, 'critical');
 assert.equal(model.health(watchedStatus({...watched, url: ''})).level, 'warn');
 console.log('ok - a url without a repo is a health check, not a configuration fault');
+
+const staging = {...app, destination: 'staging'};
+assert.match(model.deployCommandFor(app), /kamal deploy$/);
+assert.match(model.deployCommandFor(staging), /kamal deploy -d staging$/);
+assert.match(model.logsCommandFor(staging), /kamal app logs -f -d staging$/);
+assert.match(model.deployPreview(staging), /Destination: staging/);
+assert.notEqual(model.deploymentKey(app), model.deploymentKey(staging));
+assert.equal(model.deploymentKey(app), model.deploymentKey({repo: app.repo, destination: ''}));
+for (const destination of ['-x', 'a b', '$(id)', '../x']) {
+  assert.equal(model.deployCommandFor({...app, destination}), '');
+  assert.equal(model.logsCommandFor({...app, destination}), '');
+  assert.notEqual(model.deployBlockReason({...app, destination}), '');
+}
+console.log('ok - destinations reach the commands and unsafe names do not');

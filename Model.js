@@ -35,6 +35,7 @@ function sanitizeApp(app) {
   app.name = sanitize(app.name)
   app.repo = sanitize(app.repo)
   app.branch = sanitize(app.branch)
+  app.destination = sanitize(app.destination)
   app.service = sanitize(app.service)
   app.url = sanitize(app.url)
   app.host = sanitize(app.host)
@@ -411,6 +412,19 @@ function isSafePath(value) {
   return !/['"`$;&|<>\\\s]/.test(s)
 }
 
+// "" for an app with no destination, " -d <name>" for one with, and null for a
+// name that must not reach a command line. bin/ holds it to the same shape.
+function destinationFlag(app) {
+  var d = String(app && app.destination ? app.destination : "")
+  if (d === "") return ""
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(d) ? " -d " + d : null
+}
+
+// One repository can hold several deployments, one per destination.
+function deploymentKey(item) {
+  return item.repo + "\u0000" + (item.destination || "")
+}
+
 // THE WHOLE DEPLOY, in the one shape that is safe to run unattended:
 //
 //   cd <repo> && set -a && . <env> && set +a && kamal deploy
@@ -423,12 +437,15 @@ function isSafePath(value) {
 function deployCommandFor(app) {
   if (!app) return ""
   if (!isSafePath(app.repo) || !isSafePath(app.env)) return ""
-  return "cd " + app.repo + " && set -a && . " + app.env + " && set +a && kamal deploy"
+  var flag = destinationFlag(app)
+  if (flag === null) return ""
+  return "cd " + app.repo + " && set -a && . " + app.env + " && set +a && kamal deploy" + flag
 }
 
 function deployBlockReason(app) {
   if (!app || !isSafePath(app.repo) || !isSafePath(app.env)) return "No valid repo and env file configured"
   if (app.configError) return app.configError
+  if (destinationFlag(app) === null) return "Invalid destination name"
   if (!app.local || !/^[0-9a-f]{40}$/.test(app.local.headSha || "")) return "Current checkout revision is unknown; refresh first"
   if (!secretsReady(app)) return secretsText(app) || "Secrets check did not complete; refresh first"
   return ""
@@ -441,6 +458,7 @@ function deployPreview(app) {
   var lines = ["Deploy " + app.name + " to " + hosts + "?",
     "Checkout: " + (local.currentBranch || "detached HEAD") + " · " + local.headShort,
     local.headSubject || ""]
+  if (app.destination) lines.push("Destination: " + app.destination)
   if (local.currentBranch !== app.branch) lines.push("Checkout differs from tracked branch " + app.branch + ".")
   if (Number(local.toDeploy) >= 0 && Number(local.removed) >= 0) {
     lines.push(local.toDeploy + " added commit(s), " + local.removed + " removed commit(s) versus the running revision.")
@@ -456,7 +474,9 @@ function deployPreview(app) {
 function logsCommandFor(app) {
   if (!app) return ""
   if (!isSafePath(app.repo) || !isSafePath(app.env)) return ""
-  return "cd " + app.repo + " && set -a && . " + app.env + " && set +a && kamal app logs -f"
+  var flag = destinationFlag(app)
+  if (flag === null) return ""
+  return "cd " + app.repo + " && set -a && . " + app.env + " && set +a && kamal app logs -f" + flag
 }
 
 function deploymentActive(deployment) {

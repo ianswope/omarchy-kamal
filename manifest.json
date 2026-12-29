@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ianswope.kamal",
   "name": "Kamal",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": "Ian Swope",
   "license": "MIT",
   "description": "Kamal 2 apps in the Omarchy bar: whether each one answers, which revision its containers are actually running, whether every role is up, and how far that is behind what you pushed.",

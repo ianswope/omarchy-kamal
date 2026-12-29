@@ -125,7 +125,7 @@ Item {
     if (Model.deploymentActive(deploymentFor(app))) { note("A deployment is already active for " + app.name); return }
     if (deployStart.running) { note("Another deployment terminal is starting; try again shortly"); return }
     deployStart.payload = JSON.stringify(app)
-    deployStart.repo = app.repo
+    deployStart.appKey = Model.deploymentKey(app)
     deployStart.output = ""
     deployStart.command = ["/usr/bin/python3", "-I", deployHelperPath, "start"]
     deployStart.running = true
@@ -134,8 +134,8 @@ Item {
 
   function deploymentFor(app) {
     if (!app) return null
-    if (deployStart.running && deployStart.repo === app.repo) return { phase: "launching", sha: app.local.headSha }
-    return deployments[app.repo] || null
+    if (deployStart.running && deployStart.appKey === Model.deploymentKey(app)) return { phase: "launching", sha: app.local.headSha }
+    return deployments[Model.deploymentKey(app)] || null
   }
 
   function readDeployments() {
@@ -160,10 +160,10 @@ Item {
       records.forEach(function(record) {
         record.reason = Model.sanitize(record.reason)
         record.name = Model.sanitize(record.name)
-        next[record.repo] = record
+        next[Model.deploymentKey(record)] = record
       })
       var needsRefresh = records.some(function(record) {
-        var old = deployments[record.repo]
+        var old = deployments[Model.deploymentKey(record)]
         return record.phase === "verifying" && (!old || old.phase !== "verifying")
       })
       deployments = next
@@ -179,7 +179,7 @@ Item {
   Process {
     id: deployStart
     property string payload: ""
-    property string repo: ""
+    property string appKey: ""
     property string output: ""
     stdinEnabled: true
     onStarted: write(payload + "\n")

@@ -65,6 +65,7 @@ import json, pathlib, sys
 root = pathlib.Path({str(work)!r})
 host = sys.argv[-2]
 with (root / 'calls').open('a') as f: f.write(host + '\\n')
+(root / 'remote').write_text(sys.argv[-1])
 result = json.loads((root / 'responses').read_text())[host]
 print(result['output'], end='')
 sys.exit(result.get('rc', 0))
@@ -137,3 +138,44 @@ sys.exit(result.get('rc', 0))
     assert app["local"]["currentBranch"] == ""
     assert app["local"]["toDeploy"] == 0 and app["local"]["removed"] == 1
     print("ok - detached checkout and backward deployment show removed commits")
+
+    # --- destinations: merged config, filtered containers, both secrets files
+    assert "label=destination" not in (work / "remote").read_text()
+    env.write_text("TOKEN=fixture\n")
+    env.chmod(0o600)
+    (repo / ".kamal/secrets-common").write_text("SHARED=$SHARED\n")
+    (repo / ".kamal/secrets.staging").write_text("ONLY_STAGING=$ONLY_STAGING\n")
+    (repo / "config/deploy.yml").write_text("""service: fixture
+servers:
+  web: [base-host]
+proxy:
+  healthcheck: {path: /base, interval: 5}
+""")
+    (repo / "config/deploy.staging.yml").write_text("""servers:
+  web: [stage-a]
+  web2: {hosts: [stage-a], proxy: false}
+proxy:
+  healthcheck: {path: /merged}
+""")
+
+    def configure(destination):
+        config.write_text(json.dumps({"apps": [{"name": "Fixture", "repo": str(repo), "env": str(env),
+                                                "destination": destination}]}))
+
+    configure("staging")
+    app = poll({"root@stage-a": {"output": container("web") + container("web2")}})
+    assert app["destination"] == "staging" and app["deployHosts"] == ["stage-a"], app
+    assert [r["name"] for r in app["deployed"]["roles"]] == ["web", "web2"]
+    assert app["healthPath"] == "/merged" and app["service"] == "fixture"
+    assert app["deployed"]["sha"] == base
+    assert "label=destination='staging'" in (work / "remote").read_text()
+    assert app["secrets"]["missing"] == ["ONLY_STAGING", "SHARED"], app["secrets"]
+    print("ok - a destination merges its config, filters containers and checks both secrets files")
+
+    configure("absent")
+    app = poll({})
+    assert "deploy.absent.yml" in app["configError"], app
+    for bad in ("../x", "-x", "a b", "a;b", "$(id)"):
+        configure(bad)
+        assert poll({})["configError"] == "invalid destination name"
+    print("ok - missing and unsafe destinations are refused before any server is contacted")

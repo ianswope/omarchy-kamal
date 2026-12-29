@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="kamal-deployment-") as temp:
     fake.write_text(f'''#!/usr/bin/python3 -I
 import json, os, pathlib, sys, time
 assert os.environ['TOKEN'] == 'fixture-credential-do-not-store'
-pathlib.Path({str(marker)!r}).write_text(json.dumps({{"pid": os.getpid(), "pgid": os.getpgrp()}}))
+pathlib.Path({str(marker)!r}).write_text(json.dumps({{"pid": os.getpid(), "pgid": os.getpgrp(), "args": sys.argv[1:]}}))
 mode = os.environ.get('MODE', 'success')
 if mode == 'slow': time.sleep(120)
 sys.exit(23 if mode == 'fail' else 0)
@@ -98,7 +98,7 @@ sys.exit(23 if mode == 'fail' else 0)
 
     launch()
     wait_for(lambda: state()["phase"] == "verifying")
-    assert marker.exists()
+    assert json.loads(marker.read_text())["args"] == ["deploy"]
     blocked()
     assert observed(now=state()["finishedAt"] - 1)["phase"] == "verifying"
     bad = copy.deepcopy(app)
@@ -137,6 +137,34 @@ sys.exit(23 if mode == 'fail' else 0)
         assert path.stat().st_mode & 0o777 == 0o600
         assert "fixture-credential" not in path.read_text()
     print("ok - results survive helper/widget reloads; records are private and contain no credentials", flush=True)
+
+    # Another destination of the same repository is a separate deployment.
+    staging = dict(copy.deepcopy(app), destination="staging")
+    staging_key = api["snapshot"](staging)["key"]
+    assert staging_key != key
+    env.write_text("TOKEN=fixture-credential-do-not-store\n")
+    marker.unlink(missing_ok=True)
+    assert api["start"](staging)["destination"] == "staging"
+
+    def staging_state():
+        with api["Store"]() as store:
+            return store.get(staging_key)
+
+    wait_for(lambda: staging_state()["phase"] == "verifying")
+    assert json.loads(marker.read_text())["args"] == ["deploy", "-d", "staging"]
+    record = staging_state()
+    assert "absent" in api["verification_reason"](record, dict(ok=True, now=record["finishedAt"], apps=[app]))
+    assert api["verification_reason"](record, dict(ok=True, now=record["finishedAt"], apps=[app, staging])) == ""
+    assert state()["phase"] == "succeeded"
+    for bad_name in ("-x", "a b", "../x", "x;id"):
+        try:
+            api["snapshot"](dict(app, destination=bad_name))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unsafe destination was accepted")
+    (runtime / "omarchy-kamal" / (staging_key + ".json")).unlink()
+    print("ok - destinations deploy with -d and keep separate records", flush=True)
 
     launch("fail")
     wait_for(lambda: state()["phase"] == "failed")

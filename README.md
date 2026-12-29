@@ -41,6 +41,19 @@ Only `name` and `repo` are needed. Everything else — the service name, the hos
 
 `env` is the file you source before `kamal deploy`. It is what the secrets check is made against, and what the panel's deploy command sources.
 
+`destination` selects a [Kamal destination](https://kamal-deploy.org/docs/configuration/overview/#destinations). List the same repo once per destination:
+
+```json
+{
+  "name": "Dashboard (staging)",
+  "repo": "~/Projects/dashboard",
+  "destination": "staging",
+  "env": "~/.config/dashboard/staging.env"
+}
+```
+
+`config/deploy.staging.yml` is then merged over `config/deploy.yml` the way Kamal does it, only containers labelled with that destination are counted, the secrets check covers `.kamal/secrets-common` and `.kamal/secrets.staging`, and deploy and logs run with `-d staging`. Each destination has its own deployment status and lock. ERB in these files is not evaluated.
+
 Optional per app: `url` and `health` override the health check (needed when the app is reached through a separate edge and `proxy.host` is not set), `ssh` overrides monitoring to use one host for all roles. Omit it to monitor every server declared in `deploy.yml`. This override does not change where `kamal deploy` deploys.
 
 An app with no `repo` but a `url` is still health-checked. That is the way to keep one eye on something that is not deployed with Kamal at all.
@@ -67,7 +80,7 @@ Panel deployments move through **Starting deploy → Deploying → Verifying →
 
 A zero command exit starts a two-minute verification window. Only a status poll started after the command finished can verify the release. Every role and host from the confirmation must still be covered, every running container on those targets must match the confirmed SHA, and the original health endpoint must return a successful 2xx response. A changed configuration, unreachable server, mixed revision, or missing health check leaves verification incomplete. Results describe the last panel deployment; the ordinary status row continues to show the current application state.
 
-A second panel deployment for the same repository is blocked while launching, running, or verifying. This also works across widget reloads. A terminal that never starts the command fails after 60 seconds. Closing the deployment terminal interrupts the command; a widget reload does not. These locks cover deployments launched by this plugin; Kamal's own server-side locking still applies to commands launched elsewhere.
+A second panel deployment for the same repository and destination is blocked while launching, running, or verifying. This also works across widget reloads. A terminal that never starts the command fails after 60 seconds. Closing the deployment terminal interrupts the command; a widget reload does not. These locks cover deployments launched by this plugin; Kamal's own server-side locking still applies to commands launched elsewhere.
 
 The plugin reads operation state every two seconds while active (ten seconds otherwise), and refreshes remote status every fifteen seconds while an operation is active. Logs stay in the visible terminal. The copy-command action remains a plain command for manual use and is not tracked.
 
@@ -81,13 +94,13 @@ The plugin reads operation state every two seconds while active (ten seconds oth
 
 **The two panel actions do change things, and both open a visible terminal so you watch them run.** `d` runs `kamal deploy`, which builds an image, pushes it to your registry and replaces the running containers on the box — behind a confirmation dialog identifying the checkout, deployment hosts, command, and changes relative to the running revision. `l` runs `kamal app logs -f`. Neither runs without a keypress. Deployment requires a successful secrets check; logs remain available even when that check fails.
 
-**Files it reads:** `~/.config/omarchy/kamal.json` (the app list), and per app, that repo's `config/deploy.yml`, its `.kamal/secrets`, and the env file you named. Each is reached through `bin/kamal-read`, which walks to it one component at a time from `/`, holding an `openat(O_DIRECTORY|O_NOFOLLOW)` descriptor for every directory on the way and checking each one before descending: a real directory, owned by you or by root, and not writable by anyone else unless it is sticky. The file itself is then opened relative to the directory that was actually verified, with `O_NOFOLLOW` (a symlink there is refused, not followed) and `O_NONBLOCK` (a FIFO there cannot block the poll), validated on that descriptor — regular file, owned by you, one link — and read with a byte ceiling that rejects overflow rather than truncating it.
+**Files it reads:** `~/.config/omarchy/kamal.json` (the app list), and per app, that repo's `config/deploy.yml` (and `config/deploy.<destination>.yml`), its `.kamal/secrets-common` and `.kamal/secrets` (or `.kamal/secrets.<destination>`), and the env file you named. Each is reached through `bin/kamal-read`, which walks to it one component at a time from `/`, holding an `openat(O_DIRECTORY|O_NOFOLLOW)` descriptor for every directory on the way and checking each one before descending: a real directory, owned by you or by root, and not writable by anyone else unless it is sticky. The file itself is then opened relative to the directory that was actually verified, with `O_NOFOLLOW` (a symlink there is refused, not followed) and `O_NONBLOCK` (a FIFO there cannot block the poll), validated on that descriptor — regular file, owned by you, one link — and read with a byte ceiling that rejects overflow rather than truncating it.
 
 The walk is the point: `O_NOFOLLOW` on the file alone refuses a symlink *at* the file and still resolves every directory above it by name, so a symlinked parent — or one swapped between two polls of a widget that reads on a timer — moves the whole read somewhere else while each individual open still looks correct. The verified boundary is the chain of descriptors, not the pathname.
 
 **Credential values are not returned by the status helper or stored in deployment records.** The credential check reads bounded files locally to extract variable definitions and references, then reports names and missing variables. The env file's mode comes from the descriptor that was read, and is reported when it is not `600`. An explicit deployment sources the env file so Kamal receives its credentials.
 
-**Deployment state:** `$XDG_RUNTIME_DIR/omarchy-kamal/` holds one latest-operation JSON record and lock files per repository, up to 100 repositories per session. The directory is private (700), and files are private (600), owner-checked, and opened without following symlinks. Records are replaced atomically under a lock. They contain paths, revision, expected hosts/roles/health endpoint, timing, and the command result; they contain no credential values or command output. Records survive widget reloads and expire with the runtime directory, normally at logout. Active commands retain a separate lock, including when their runner stops unexpectedly.
+**Deployment state:** `$XDG_RUNTIME_DIR/omarchy-kamal/` holds one latest-operation JSON record and lock files per repository and destination, up to 100 repositories per session. The directory is private (700), and files are private (600), owner-checked, and opened without following symlinks. Records are replaced atomically under a lock. They contain paths, revision, expected hosts/roles/health endpoint, timing, and the command result; they contain no credential values or command output. Records survive widget reloads and expire with the runtime directory, normally at logout. Active commands retain a separate lock, including when their runner stops unexpectedly.
 
 **Network:** health checks use the configured HTTP/S endpoint without following redirects, and container probes use SSH to configured hosts. Explicit fetch contacts origin; explicit deploy uses Kamal's registry and server connections. The tracking helper itself makes no network requests. There is no telemetry.
 
@@ -111,7 +124,7 @@ The test suite requires Node.js in addition to the runtime dependencies. It uses
 - `test/walk-test.py` plants a symlinked parent, a symlink two levels up, a symlink at the file, a `..`, a non-sticky world-writable parent, a FIFO, an oversized file and a hard link, and asserts each is refused while an ordinary file down a clean chain is read.
 - `test/watchdog-test.sh` stands in an `ssh` that never returns, runs a copy of the script with a three-second ceiling, and asserts the run ends anyway, that the `ssh` does not outlive it, and that it had a process group of its own.
 
-- `test/workflow-test.py` covers separate web/worker hosts, missing replicas, failed and malformed probes, mixed revisions, overlapping containers, checkout-versus-origin differences, detached HEAD, backward deployment, and normal poll completion with captured output.
+- `test/workflow-test.py` covers separate web/worker hosts, missing replicas, failed and malformed probes, mixed revisions, overlapping containers, checkout-versus-origin differences, detached HEAD, backward deployment, destination merging and filtering, and normal poll completion with captured output.
 - `test/model-test.cjs` covers panel severity, preview text, markup sanitization, failed secrets checks, and deployment phase presentation.
 - `test/deployment-test.py` runs a fake terminal and fake Kamal command to check command results, changed HEAD, duplicate launches, interrupted/orphaned commands, reload persistence, stale and incomplete verification, and private state handling.
 

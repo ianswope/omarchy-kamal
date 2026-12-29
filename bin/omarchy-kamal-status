@@ -235,6 +235,12 @@ service_is_safe() {
   [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
 }
 
+# A destination becomes part of two file names, a remote docker filter and the
+# deploy command, so it is held to a bare word: no dots, slashes or leading dash.
+destination_is_safe() {
+  [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]]
+}
+
 # Local paths are read, and are also interpolated into the deploy command the
 # panel offers. Metacharacters in one are a config mistake in every realistic
 # case, so they are refused rather than quoted.
@@ -300,12 +306,15 @@ fi
 # Each result is bounded and always identifies its host. Empty successful
 # docker output means missing containers; docker/SSH failures mean unknown.
 probe_host() {
-  local target="$1" service="$2" out="$3"
-  local output="" error="" rc=0 remote_cmd
+  local target="$1" service="$2" destination="$3" out="$4"
+  local output="" error="" rc=0 remote_cmd filters
   if ! ssh_target_is_safe "$target"; then
     error="refusing an ssh target with unexpected characters"
   else
-    remote_cmd="docker ps -a --filter label=service=$(shell_quote "$service") --format '{{.Label \"role\"}}|{{.Names}}|{{.Image}}|{{.State}}'"
+    filters="--filter label=service=$(shell_quote "$service")"
+    # Destinations of one service can share a host; only this one's count.
+    [[ -n $destination ]] && filters+=" --filter label=destination=$(shell_quote "$destination")"
+    remote_cmd="docker ps -a $filters --format '{{.Label \"role\"}}|{{.Names}}|{{.Image}}|{{.State}}'"
     output=$(LC_ALL=C "$TIMEOUT" --foreground -k 2 "$SSH_DEADLINE" "$SSH" "${SSH_OPTS[@]}" -- "$target" \
       "$remote_cmd" 2>&1 | "$HEAD" -c $((REMOTE_MAX + 1)))
     rc=$?
@@ -326,7 +335,7 @@ probe_host() {
 
 probe_app() {
   local idx="$1" out="$2"
-  local name repo branch envfile url_override health_override ssh_override
+  local name repo branch envfile url_override health_override ssh_override destination
   local app
   app=$("$JQ" -c --argjson i "$idx" '.apps[$i]' <<<"$CONFIG_DOC")
 
@@ -337,6 +346,7 @@ probe_app() {
   url_override=$("$JQ" -r '.url' <<<"$app")
   health_override=$("$JQ" -r '.health' <<<"$app")
   ssh_override=$("$JQ" -r '.ssh' <<<"$app")
+  destination=$("$JQ" -r '.destination' <<<"$app")
   repo=$(expand_home "$repo")
   envfile=$(expand_home "$envfile")
 
@@ -348,9 +358,12 @@ probe_app() {
     cfg_err="refusing a repo path containing shell metacharacters"
   elif [[ $repo != /* ]]; then
     cfg_err="repo path must be absolute: $repo"
+  elif [[ -n $destination ]] && ! destination_is_safe "$destination"; then
+    cfg_err="invalid destination name"
   else
-    local yml
-    yml=$(read_helper deploy-yml "$repo/config/deploy.yml")
+    local yml yml_files=("$repo/config/deploy.yml")
+    [[ -n $destination ]] && yml_files+=("$repo/config/deploy.$destination.yml")
+    yml=$(read_helper deploy-yml "${yml_files[@]}")
     if [[ -z $yml ]] || ! "$JQ" -e . >/dev/null 2>&1 <<<"$yml"; then
       cfg_err="could not read $repo/config/deploy.yml"
     elif [[ $("$JQ" -r '.ok' <<<"$yml") != true ]]; then
@@ -422,7 +435,7 @@ probe_app() {
     host_count=$("$JQ" -r 'length' <<<"$hosts_json")
     for (( host_idx = 0; host_idx < host_count; host_idx++ )); do
       target=$("$JQ" -r --argjson i "$host_idx" '.[$i]' <<<"$hosts_json")
-      probe_host "$target" "$service" "$tmpdir/host-$idx-$host_idx.json" &
+      probe_host "$target" "$service" "$destination" "$tmpdir/host-$idx-$host_idx.json" &
       host_pids+=("$!")
       # Bound fan-out within each app; the whole run still has its deadline.
       if (( ${#host_pids[@]} == 8 )); then
@@ -497,15 +510,27 @@ probe_app() {
   # sourcing the wrong one deploys an app with another's credentials, or dies
   # mid-deploy on a variable nobody looked up.
   local s_checked=false s_missing="[]" s_mode="" s_err="" s_literals=0
-  if [[ -n $repo && -f $repo/.kamal/secrets ]]; then
-    local secrets_doc required
-    secrets_doc=$(read_helper secret-names "$repo/.kamal/secrets")
-    if [[ -z $secrets_doc ]] || [[ $("$JQ" -r '.ok // false' <<<"$secrets_doc" 2>/dev/null) != true ]]; then
-      s_err=$("$JQ" -r '.error // "could not read .kamal/secrets"' <<<"${secrets_doc:-\{\}}" 2>/dev/null)
-      s_err=${s_err:-"could not read .kamal/secrets"}
-    else
-      s_literals=$(int_or "$("$JQ" -r '.literals // 0' <<<"$secrets_doc")" 0)
-      required=$("$JQ" -c '.required' <<<"$secrets_doc")
+  # The two files Kamal itself loads, either of which may be absent:
+  # secrets-common, then secrets or secrets.<destination>.
+  local secrets_file secrets_files=()
+  if [[ -n $repo ]] && { [[ -z $destination ]] || destination_is_safe "$destination"; }; then
+    for secrets_file in secrets-common "secrets${destination:+.$destination}"; do
+      [[ -f $repo/.kamal/$secrets_file ]] && secrets_files+=("$secrets_file")
+    done
+  fi
+  if (( ${#secrets_files[@]} )); then
+    local secrets_doc required="[]"
+    for secrets_file in "${secrets_files[@]}"; do
+      secrets_doc=$(read_helper secret-names "$repo/.kamal/$secrets_file")
+      if [[ -z $secrets_doc ]] || [[ $("$JQ" -r '.ok // false' <<<"$secrets_doc" 2>/dev/null) != true ]]; then
+        s_err=$("$JQ" -r '.error // ""' <<<"$secrets_doc" 2>/dev/null)
+        s_err=${s_err:-"could not read .kamal/$secrets_file"}
+        break
+      fi
+      s_literals=$(( s_literals + $(int_or "$("$JQ" -r '.literals // 0' <<<"$secrets_doc")" 0) ))
+      required=$("$JQ" -c --argjson seen "$required" '$seen + .required | unique' <<<"$secrets_doc")
+    done
+    if [[ -z $s_err ]]; then
       if [[ -z $envfile ]]; then
         s_err="no env file configured"
       elif ! path_is_safe "$envfile"; then
@@ -528,7 +553,7 @@ probe_app() {
   fi
 
   "$JQ" -n \
-    --arg name "$name" --arg repo "$repo" --arg branch "$branch" \
+    --arg name "$name" --arg repo "$repo" --arg branch "$branch" --arg destination "$destination" \
     --arg service "$service" --arg url "$url" --arg healthPath "$health_path" \
     --argjson hosts "$hosts_json" --argjson deployHosts "$deploy_hosts" --argjson versions "$versions_json" \
     --arg currentBranch "$current_branch" --arg headSubject "$head_subject" \
@@ -544,7 +569,7 @@ probe_app() {
     --argjson sChecked "$s_checked" --argjson sMissing "$s_missing" \
     --arg sMode "$s_mode" --arg sErr "$s_err" --argjson sLiterals "$(int_or "$s_literals" 0)" \
     '{
-      name: $name, repo: $repo, branch: $branch, service: $service,
+      name: $name, repo: $repo, branch: $branch, destination: $destination, service: $service,
       url: $url, healthPath: $healthPath, host: $host, hosts: $hosts, deployHosts: $deployHosts, env: $envfile,
       configError: $cfgErr,
       health: {checked: $hChecked, code: $hCode, ok: ($hCode >= 200 and $hCode < 400),

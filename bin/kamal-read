@@ -219,7 +219,7 @@ def cmd_config(path):
         if not isinstance(entry, dict):
             fail("config `apps` holds something that is not an object")
         row = {}
-        for key in ("name", "repo", "branch", "env", "url", "health", "ssh"):
+        for key in ("name", "repo", "branch", "env", "url", "health", "ssh", "destination"):
             value = entry.get(key, "")
             if value is None:
                 value = ""
@@ -274,7 +274,18 @@ def cmd_names(path, want_literals):
     out(payload)
 
 
-def cmd_deploy_yml(path):
+def deep_merge(base, override):
+    """Kamal's own rule: mappings merge by key, anything else is replaced."""
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def load_yaml(path):
     data, _ = read_bounded(path, LIMITS["deploy-yml"])
     text = decode(data, path)
     try:
@@ -290,6 +301,13 @@ def cmd_deploy_yml(path):
 
     if not isinstance(doc, dict):
         fail("%s is not a YAML mapping" % path)
+    return doc
+
+
+def cmd_deploy_yml(path, destination_path=None):
+    doc = load_yaml(path)
+    if destination_path is not None:
+        doc = deep_merge(doc, load_yaml(destination_path))
 
     # --- roles and their hosts ---------------------------------------------
     def host_list(raw):
@@ -362,14 +380,14 @@ def cmd_deploy_yml(path):
 
 def main():
     if len(sys.argv) < 3:
-        fail("usage: kamal-read <config|deploy-yml|secret-names|env-names> <path>")
+        fail("usage: kamal-read <config|deploy-yml|secret-names|env-names> <path> [destination deploy.yml]")
     verb, path = sys.argv[1], sys.argv[2]
     if not path.startswith("/"):
         fail("path must be absolute: %s" % path)
     if verb == "config":
         cmd_config(path)
     elif verb == "deploy-yml":
-        cmd_deploy_yml(path)
+        cmd_deploy_yml(path, sys.argv[3] if len(sys.argv) > 3 else None)
     elif verb == "secret-names":
         cmd_names(path, want_literals=True)
     elif verb == "env-names":

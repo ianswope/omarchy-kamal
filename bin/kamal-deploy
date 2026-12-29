@@ -182,7 +182,8 @@ def targets(app):
 def verification_reason(record, status):
     if not status.get("ok") or status.get("now", 0) < record["finishedAt"]:
         return "Waiting for a fresh status check after deployment"
-    app = next((a for a in status.get("apps", []) if a.get("repo") == record["repo"]), None)
+    app = next((a for a in status.get("apps", []) if a.get("repo") == record["repo"]
+                and (a.get("destination") or "") == record.get("destination", "")), None)
     if app is None:
         return "App is absent from the current status check"
     expected = record["expected"]
@@ -217,13 +218,19 @@ def snapshot(app):
     repo, env = app.get("repo", ""), app.get("env", "")
     if any(not p.startswith("/") or re.search(r"['\"`$;&|<>\\\s]", p) for p in (repo, env)):
         raise ValueError("invalid repository or env path")
+    destination = app.get("destination") or ""
+    if destination and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", destination):
+        raise ValueError("invalid destination name")
     sha = app.get("local", {}).get("headSha", "")
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("confirmed revision is missing")
     secret_check = app.get("secrets", {})
     if not secret_check.get("checked") or secret_check.get("error") or secret_check.get("missing") or app.get("configError"):
         raise ValueError("deployment preflight did not pass")
-    return dict(key=hashlib.sha256(repo.encode()).hexdigest(), token=secrets.token_hex(16),
+    # Kamal locks per destination, and staging and production are separate
+    # deployments of one repository, so each has its own record and lease.
+    identity = repo + ("\0" + destination if destination else "")
+    return dict(key=hashlib.sha256(identity.encode()).hexdigest(), destination=destination, token=secrets.token_hex(16),
                 repo=repo, env=env, sha=sha, name=str(app.get("name", ""))[:200],
                 phase="launching", startedAt=time.time(), exitCode=None, reason="",
                 expected=dict(targets=targets(app), deployHosts=sorted(app.get("deployHosts", [])),
@@ -231,7 +238,7 @@ def snapshot(app):
 
 
 def public(record):
-    return {k: record.get(k) for k in ("repo", "name", "sha", "phase", "reason", "exitCode", "startedAt", "finishedAt")}
+    return {k: record.get(k) for k in ("repo", "destination", "name", "sha", "phase", "reason", "exitCode", "startedAt", "finishedAt")}
 
 
 def start(app):
@@ -256,7 +263,7 @@ def start(app):
 
 DEPLOY_COMMAND = '''cd -- "$1" && set -a && . "$2" && set +a && {
   if [ "$(/usr/bin/git rev-parse HEAD)" = "$3" ]; then
-    kamal deploy
+    kamal deploy ${4:+-d "$4"}
   else
     /usr/bin/printf '%s\\n' 'Checkout changed; refresh and confirm again.'
     false
@@ -286,7 +293,8 @@ def run_deployment(key, token):
         signal.signal(signum, on_signal)
     try:
         child = subprocess.Popen(["/usr/bin/bash", "-c", DEPLOY_COMMAND, "kamal-deploy",
-                                  record["repo"], record["env"], record["sha"]], start_new_session=True,
+                                  record["repo"], record["env"], record["sha"],
+                                  record.get("destination", "")], start_new_session=True,
                                  pass_fds=(lease,))
         while child.poll() is None:
             if interrupted:
