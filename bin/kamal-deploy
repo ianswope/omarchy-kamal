@@ -229,6 +229,9 @@ def snapshot(app):
     sha = app.get("local", {}).get("headSha", "")
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("confirmed revision is missing")
+    fingerprint = app.get("local", {}).get("fingerprint", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise ValueError("the deployment settings could not be recorded; refresh first")
     secret_check = app.get("secrets", {})
     if not secret_check.get("checked") or secret_check.get("error") or secret_check.get("missing") or app.get("configError"):
         raise ValueError("deployment preflight did not pass")
@@ -238,7 +241,7 @@ def snapshot(app):
     if remote:
         identity += "\0\0" + remote
     return dict(key=hashlib.sha256(identity.encode()).hexdigest(), destination=destination, remote=remote, token=secrets.token_hex(16),
-                repo=repo, env=env, sha=sha, name=str(app.get("name", ""))[:200],
+                repo=repo, env=env, sha=sha, fingerprint=fingerprint, name=str(app.get("name", ""))[:200],
                 phase="launching", startedAt=time.time(), exitCode=None, reason="",
                 expected=dict(targets=targets(app), deployHosts=sorted(app.get("deployHosts", [])),
                               url=app.get("url", ""), healthPath=app.get("healthPath", "")))
@@ -268,14 +271,22 @@ def start(app):
     return public(record)
 
 
-DEPLOY_COMMAND = '''cd -- "$1" && set -a && . "$2" && set +a && {
-  if [ "$(/usr/bin/git rev-parse HEAD)" = "$3" ]; then
-    kamal deploy ${4:+-d "$4"}
-  else
-    /usr/bin/printf '%s\\n' 'Checkout changed; refresh and confirm again.'
-    false
-  fi
-}'''
+CHANGED = 75  # EX_TEMPFAIL: nothing was run; check again and retry
+
+# $1 repo, $2 env file, $3 commit, $4 destination, $5 fingerprint, $6 the
+# program that computes it. Positional, because the env file can assign any
+# name. Checked before the env file is loaded, so a changed one never runs, and
+# again after, so what was loaded is what was confirmed.
+DEPLOY_COMMAND = '''cd -- "$1" || exit 1
+confirmed() {
+  [ "$(/usr/bin/git rev-parse HEAD)" = "$3" ] && [ "$(/usr/bin/python3 -I -c "$6" "$1" "$2")" = "$5" ] && return
+  /usr/bin/printf '%s\\n' 'The checkout or its deployment settings changed after they were checked.' 'Nothing was deployed. Refresh and confirm again.'
+  exit ''' + str(CHANGED) + '''
+}
+confirmed "$@"
+set -a && . "$2" && set +a || exit 1
+confirmed "$@"
+kamal deploy ${4:+-d "$4"}'''
 
 
 # A non-interactive ssh command reads no profile, so a version manager's kamal
@@ -284,7 +295,8 @@ REMOTE_PATH = 'PATH="$HOME/.local/share/mise/shims:$HOME/.rbenv/shims:$HOME/.asd
 
 
 def deploy_argv(record):
-    values = ["kamal-deploy", record["repo"], record["env"], record["sha"], record.get("destination", "")]
+    values = ["kamal-deploy", record["repo"], record["env"], record["sha"], record.get("destination", ""),
+              record["fingerprint"], Path(SCRIPT).with_name("kamal-fingerprint").read_text()]
     remote = record.get("remote", "")
     if not remote:
         return ["/usr/bin/bash", "-c", DEPLOY_COMMAND, *values]
@@ -295,6 +307,18 @@ def deploy_argv(record):
             shlex.join(["/usr/bin/bash", "-c", REMOTE_PATH + DEPLOY_COMMAND, *values])]
 
 
+def banner(record):
+    """What is about to run, first thing in the terminal: one app, by name."""
+    name = "".join(c for c in record["name"] if c.isprintable()) or "this app"
+    lines = [f"Deploying {name} only", f"  Revision  {record['sha'][:7]}",
+             f"  To        {', '.join(record['expected']['deployHosts'])}"]
+    if record.get("destination"):
+        lines.append(f"  As        {record['destination']}")
+    if record.get("remote"):
+        lines.append(f"  Runs on   {record['remote']}")
+    return "\n" + "\n".join(lines) + "\n"
+
+
 def run_deployment(key, token):
     with Store() as store:
         record = store.get(key)
@@ -303,6 +327,7 @@ def run_deployment(key, token):
         lease = store.lease(key)
         record.update(phase="running", pid=os.getpid(), processIdentity=process_identity(os.getpid()))
         store.put(record)
+    print(banner(record), flush=True)
     child = None
     interrupted = None
 
@@ -338,6 +363,8 @@ def run_deployment(key, token):
         rc = 127
     finished = math.ceil(time.time())
     failure = f"Deployment command exited {rc}"
+    if rc == CHANGED:
+        failure = "Checkout or settings changed after the check; nothing deployed, refresh and confirm again"
     if record.get("remote") and rc == 255:
         # ssh's own code: the command may have been part way through.
         failure = f"No connection to {record['remote']}, or it was lost; check the app before deploying again"

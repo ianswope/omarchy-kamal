@@ -1,0 +1,99 @@
+#!/usr/bin/python3 -I
+"""Print one digest for everything outside the commit that a deploy depends on.
+
+Usage: kamal-fingerprint <repo> <env file>
+
+The status check records it and the deploy recomputes it, on the same machine,
+immediately before Kamal starts. A difference means that what was confirmed is
+not what would run. It covers the env file, everything under config/ and
+.kamal/ (ignored files too: config/master.key is one), and every path Git
+reports as changed or untracked.
+
+Metadata only: device, inode, mode, owner, size, and modification and change
+times. No file is opened, so the digest holds nothing derived from a secret.
+Writing, replacing or renaming a file always moves its change time, which
+cannot be set by hand.
+
+Prints nothing and exits 1 when it cannot see everything.
+"""
+import hashlib
+import os
+import pwd
+import stat
+import subprocess
+import sys
+
+MAX_ENTRIES = 20000
+MAX_STATUS = 4 * 1024 * 1024
+
+
+def main():
+    repo, env = sys.argv[1:3]
+    digest = hashlib.sha256()
+    count = 0
+
+    def add(*fields):
+        for field in fields:
+            raw = field if isinstance(field, bytes) else str(field).encode()
+            digest.update(b"%d:" % len(raw) + raw)
+
+    def add_path(path):
+        nonlocal count
+        count += 1
+        if count > MAX_ENTRIES:
+            raise ValueError("too many files")
+        add(path)
+        # A link is itself and also what it points at.
+        for look in (os.lstat, os.stat):
+            try:
+                info = look(path)
+            except FileNotFoundError:
+                add("absent")
+                continue
+            add(info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                "" if stat.S_ISDIR(info.st_mode) else info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def failed(error):
+        raise error
+
+    root = os.fsencode(repo)
+    add_path(os.fsencode(env))
+    for top in (b"config", b".kamal"):
+        base = os.path.join(root, top)
+        add_path(base)
+        if not os.path.isdir(base):
+            continue
+        for directory, names, files in os.walk(base, onerror=failed):
+            names.sort()
+            for name in sorted(names + files):
+                add_path(os.path.join(directory, name))
+
+    # A replaced environment, so that this answers the same way before and after
+    # the env file has been loaded into the shell that runs it.
+    process = subprocess.Popen(
+        ["/usr/bin/git", "-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0",
+             "HOME": pwd.getpwuid(os.getuid()).pw_dir})
+    listing = process.stdout.read(MAX_STATUS + 1)
+    if len(listing) > MAX_STATUS:
+        process.kill()
+        process.wait()
+        raise ValueError("too many changes")
+    if process.wait() != 0:
+        raise ValueError("git status failed")
+    add(listing)
+    entries = iter(listing.split(b"\0"))
+    for entry in entries:
+        if not entry:
+            continue
+        add_path(os.path.join(root, entry[3:]))
+        if entry[:1] in b"RC":
+            next(entries, None)  # where it came from; already in the listing
+    print(digest.hexdigest())
+
+
+try:
+    main()
+except (OSError, ValueError):
+    sys.exit(1)

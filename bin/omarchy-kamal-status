@@ -308,7 +308,7 @@ fi
 #
 # `remote` names the machine that holds the checkouts, the env files and the
 # keys to the servers. The whole check then runs THERE, because every path in
-# the app list is a path on that machine. This script and its two helpers are
+# the app list is a path on that machine. This script and its helpers are
 # sent along on stdin with the app list, into a private directory that is
 # removed when the run ends, so nothing has to be installed on the far side or
 # kept at the same version. The list that is sent carries no `remote`, so the
@@ -323,7 +323,7 @@ run_on_remote() {
   # shellcheck disable=SC2016 # expanded by the remote shell, not this one
   remote_cmd='umask 077; d=$(/usr/bin/mktemp -d) || exit 1; trap '\''/usr/bin/rm -rf -- "$d"'\'' EXIT
 /usr/bin/tar -xf - -C "$d" && /usr/bin/bash -- "$d/omarchy-kamal-status" "$d/kamal.json" '"$DO_FETCH"
-  document=$("$TAR" -cf - -C "$HERE" omarchy-kamal-status kamal-read kamal-containers.jq -C "$tmpdir" kamal.json \
+  document=$("$TAR" -cf - -C "$HERE" omarchy-kamal-status kamal-read kamal-fingerprint kamal-containers.jq -C "$tmpdir" kamal.json \
     | "$TIMEOUT" --foreground -k 2 "$REMOTE_DEADLINE" "$SSH" "${SSH_OPTS[@]}" \
         -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -- "$remote" \
         "/usr/bin/bash -c $(shell_quote "$remote_cmd")" 2>"$tmpdir/error" \
@@ -395,6 +395,15 @@ probe_app() {
   destination=$("$JQ" -r '.destination' <<<"$app")
   repo=$(expand_home "$repo")
   envfile=$(expand_home "$envfile")
+
+  # --- what a deploy would depend on, beyond the commit ---------------------
+  # Taken BEFORE any of it is read, so a change during this check makes the
+  # deploy refuse rather than slip in between the reading and the record.
+  local fingerprint=""
+  if [[ $repo == /* && $envfile == /* ]] && path_is_safe "$repo" && path_is_safe "$envfile"; then
+    fingerprint=$("$TIMEOUT" --foreground -k 2 15 "$PYTHON" -I "$HERE/kamal-fingerprint" "$repo" "$envfile" 2>/dev/null)
+    [[ $fingerprint =~ ^[0-9a-f]{64}$ ]] || fingerprint=""
+  fi
 
   # --- what the app's own deploy.yml says ----------------------------------
   local service="" roles_json="[]" proxy_host="" health_path="/up" ssh_user="root" cfg_err=""
@@ -606,7 +615,7 @@ probe_app() {
     --argjson hosts "$hosts_json" --argjson deployHosts "$deploy_hosts" --argjson versions "$versions_json" \
     --arg currentBranch "$current_branch" --arg headSubject "$head_subject" \
     --argjson toDeploy "$to_deploy" --argjson removed "$removed" \
-    --argjson checkoutBehind "$checkout_behind" \
+    --argjson checkoutBehind "$checkout_behind" --arg fingerprint "$fingerprint" \
     --arg host "$host" --arg envfile "$envfile" --arg cfgErr "$cfg_err" \
     --argjson hChecked "$h_checked" --argjson hCode "$(int_or "$h_code" 0)" \
     --argjson hMs "$(int_or "$h_ms" 0)" --arg hErr "$h_err" \
@@ -628,7 +637,7 @@ probe_app() {
       local: {originSha: $oSha, originShort: ($oSha | .[0:7]),
               headSha: $headSha, headShort: ($headSha | .[0:7]),
               currentBranch: $currentBranch, headSubject: $headSubject,
-              toDeploy: $toDeploy, removed: $removed, checkoutBehind: $checkoutBehind,
+              toDeploy: $toDeploy, removed: $removed, checkoutBehind: $checkoutBehind, fingerprint: $fingerprint,
               behind: $behind, unpushed: $unpushed, dirty: $dirty,
               fetchedAt: $fetched, error: $lErr},
       secrets: {checked: $sChecked, missing: $sMissing, mode: $sMode,

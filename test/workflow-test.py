@@ -55,7 +55,7 @@ servers:
     config.write_text(json.dumps({"apps": [{"name": "Fixture", "repo": str(repo), "env": str(env)}]}))
     bindir = work / "bin"
     bindir.mkdir()
-    for name in ("kamal-read", "kamal-containers.jq"):
+    for name in ("kamal-read", "kamal-fingerprint", "kamal-containers.jq"):
         shutil.copy2(ROOT / "bin" / name, bindir / name)
     ssh = bindir / "ssh-fixture"
     # Fixtures supply the exact remote docker format. Record each target to
@@ -164,7 +164,7 @@ sys.exit(result.get('rc', 0))
     assert remote_app.pop("remote") == "control"
     for each in (expected, remote_app):
         each["health"].pop("latencyMs")
-    assert remote_app == expected
+    assert remote_app == expected and len(expected["local"]["fingerprint"]) == 64
     assert expected["local"]["checkoutBehind"] == 2
     assert sorted((work / "calls").read_text().splitlines()) == sorted(healthy)
     assert not list((work / "far").iterdir()), "the remote scratch directory was left behind"

@@ -10,7 +10,7 @@ const sha = 'a'.repeat(40);
 const app = {
   name: 'Test', repo: '/tmp/repo', env: '/tmp/env', branch: 'main',
   deployHosts: ['web', 'jobs'], configError: '',
-  local: {headSha: sha, headShort: sha.slice(0, 7), currentBranch: 'feature',
+  local: {headSha: sha, fingerprint: 'f'.repeat(64), headShort: sha.slice(0, 7), currentBranch: 'feature',
     headSubject: 'Actual change', toDeploy: 1, removed: 2, behind: 9, unpushed: 1},
   secrets: {checked: true, missing: [], error: ''},
   deployed: {versions: [sha], roles: []}
@@ -98,6 +98,7 @@ for (const command of [model.deployCommandFor(remote), model.logsCommandFor(remo
   assert.match(command, /mise\/shims.*cd \/tmp\/repo && set -a && \. \/tmp\/env.* -d staging'$/);
 }
 assert.match(model.deployPreview(remote), /Runs on: control/);
+assert.match(model.deployPreview(remote), /\ncd \/tmp\/repo .*kamal deploy -d staging$/);
 assert.equal(model.deployBlockReason(remote), '');
 assert.notEqual(model.deploymentKey(remote), model.deploymentKey({...remote, remote: ''}));
 for (const name of ['-oProxyCommand=x', 'a b', "a'b", '$(id)']) {
@@ -108,3 +109,19 @@ for (const name of ['-oProxyCommand=x', 'a b', "a'b", '$(id)']) {
 assert.doesNotMatch(preview, /OLD CHECKOUT|Runs on/);
 assert.match(model.deployPreview({...app, local: {...app.local, checkoutBehind: 2}}), /OLD CHECKOUT: it lacks 2/);
 console.log('ok - a control host wraps the commands, and a checkout behind origin is called out');
+
+const kinds = a => Array.from(model.rowActions(a), x => x.kind);
+assert.deepEqual(kinds({...app, url: 'https://example.invalid'}), ['deploy', 'logs', 'copy', 'open']);
+assert.deepEqual(kinds(app), ['deploy', 'logs', 'copy']);
+assert.deepEqual(kinds(watched), ['open']);
+assert.match(model.rowActions(app)[0].text, /Deploy Test/);
+assert.notEqual(model.rowKey(app), model.rowKey(staging));
+assert.notEqual(model.rowKey(watched), model.rowKey({...watched, name: 'Other'}));
+assert.match(preview, /^Deploy Test\?\nOnly this app is deployed, to web, jobs\./);
+assert.equal(model.activeText({a: {phase: 'running', name: 'One', remote: 'control'}, b: {phase: 'succeeded', name: 'Two'}}),
+  'Deploying: One on control');
+assert.equal(model.activeText({}), '');
+console.log('ok - a row offers named actions, and the running app is named');
+
+assert.match(model.deployBlockReason({...app, local: {...app.local, fingerprint: ''}}), /could not be recorded/);
+console.log('ok - a deploy needs a record of the settings it was confirmed with');

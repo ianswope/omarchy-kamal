@@ -67,7 +67,7 @@ If your checkouts, env files and server keys live on a build server and not on t
 }
 ```
 
-`remote` is anything `ssh` accepts as a destination, reachable with a key and no prompt. Every path in the list is then a path **on that machine**, and `~` is its home directory. Status checks run there, `d` and `l` open the usual local terminal and run Kamal there over ssh, and `y` copies the full ssh command. It applies to the whole list.
+`remote` is anything `ssh` accepts as a destination, reachable with a key and no prompt. Every path in the list is then a path **on that machine**, and `~` is its home directory. Status checks run there, deploy and logs open the usual local terminal and run Kamal there over ssh, and **Copy command** copies the full ssh command. It applies to the whole list.
 
 The build server needs `bash`, `tar`, `jq`, `curl`, `git` and `python3` with PyYAML in `/usr/bin`, plus Kamal for deploys (on PATH, or through mise, rbenv or asdf shims). The plugin does not need to be installed there: each check sends its own scripts to a private temporary directory and removes it afterwards.
 
@@ -75,9 +75,13 @@ The deployment is tied to the terminal. Closing it, or losing the connection, en
 
 An app with no `repo` but a `url` is still health-checked. That is the way to keep one eye on something that is not deployed with Kamal at all.
 
-## Keys
+## Using the panel
 
-`enter` open · `d` deploy · `l` logs · `y` copy the deploy command · `r` refresh · `f` fetch from origin · `e` edit the config
+Click an app, or press `enter` on it, to open its row: **Deploy _name_…**, **Logs**, **Copy command** and **Open site**. `←` `→` move between the buttons and `enter` presses one. An open row stays the target until it is closed; moving the pointer over another row does not change it.
+
+Shortcuts for the highlighted app: `o` open site · `d` deploy · `t` logs · `y` copy the deploy command. For the panel: `r` refresh · `f` fetch from origin · `e` edit the config.
+
+A deployment is always of one app. Its name is on the button, in the confirmation, at the top of the panel while it runs, and in the first line of the terminal.
 
 Deploy and logs open a floating terminal. They run, in one shell and never two:
 
@@ -89,7 +93,9 @@ cd <repo> && set -a && . <env> && set +a && kamal deploy
 
 The deploy confirmation shows the current checkout branch (or detached HEAD), SHA, commit subject, configured deployment hosts, and added/removed commit counts against the running revision. The ordinary app row still compares deployment with `origin/<branch>`. If instances disagree or a server cannot be checked, the deploy comparison is explicitly unknown. When the checkout lacks commits that are already on `origin/<branch>`, the confirmation says so, since a deploy would leave them out. Uncommitted changes are reported separately: Kamal’s default Git build excludes them, while a configured local build context may include them.
 
-The confirmation holds a snapshot of the selected app. Before launching Kamal, the terminal command checks that HEAD still matches the confirmed SHA and refuses a changed checkout. This is a launch-time check, not a repository lock; avoid changing the checkout or deployment configuration while deploying.
+The confirmation holds a snapshot of the selected app. Before Kamal starts, the terminal command checks that HEAD still matches the confirmed SHA **and that nothing else the deploy depends on has changed since the status check behind the confirmation**: the env file, everything under `config/` and `.kamal/` (including ignored files such as `config/master.key`), and every file Git reports as changed or untracked. It checks before loading the env file and again after. On any difference it deploys nothing and asks you to refresh and confirm again.
+
+That comparison is one digest of file metadata (inode, mode, owner, size, modification and change times), made by `bin/kamal-fingerprint`. No file is opened for it, so it contains nothing derived from a credential. It does not follow what those files refer to elsewhere, such as another file your env file sources, and it is a check at launch and not a lock: avoid changing the checkout while Kamal is running.
 
 ## Deployment results
 
@@ -109,7 +115,7 @@ The plugin reads operation state every two seconds while active (ten seconds oth
 
 **Status probes do not modify repositories, configuration, or remote servers.** It makes one HTTPS request to each app's health URL, and one ssh connection per unique host within each app, each running a single `docker ps` (up to eight host probes at a time per app). Probe results use short-lived local scratch files. With `remote` set, there is one more ssh connection, to that machine, and the scratch files and requests above are made there. Deployment tracking separately maintains the session records described below.
 
-**The two panel actions do change things, and both open a visible terminal so you watch them run.** `d` runs `kamal deploy`, which builds an image, pushes it to your registry and replaces the running containers on the box — behind a confirmation dialog identifying the checkout, deployment hosts, command, and changes relative to the running revision. `l` runs `kamal app logs -f`. Neither runs without a keypress. Deployment requires a successful secrets check; logs remain available even when that check fails.
+**The two panel actions do change things, and both open a visible terminal so you watch them run.** Deploy runs `kamal deploy`, which builds an image, pushes it to your registry and replaces the running containers on the box — behind a confirmation dialog identifying the checkout, deployment hosts, command, and changes relative to the running revision. Logs runs `kamal app logs -f`. Neither runs without a click or keypress. Deployment requires a successful secrets check; logs remain available even when that check fails.
 
 **Files it reads:** `~/.config/omarchy/kamal.json` (the app list), and per app, that repo's `config/deploy.yml` (and `config/deploy.<destination>.yml`), its `.kamal/secrets-common` and `.kamal/secrets` (or `.kamal/secrets.<destination>`), and the env file you named. Each is reached through `bin/kamal-read`, which walks to it one component at a time from `/`, holding an `openat(O_DIRECTORY|O_NOFOLLOW)` descriptor for every directory on the way and checking each one before descending: a real directory, owned by you or by root, and not writable by anyone else unless it is sticky (a group that contains only you, the default on Debian and Fedora, is not anyone else). The file itself is then opened relative to the directory that was actually verified, with `O_NOFOLLOW` (a symlink there is refused, not followed) and `O_NONBLOCK` (a FIFO there cannot block the poll), validated on that descriptor — regular file, owned by you, one link — and read with a byte ceiling that rejects overflow rather than truncating it. Deploy configuration is also measured with its YAML aliases expanded, before anything is built from it, so a small file cannot become an enormous document.
 

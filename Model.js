@@ -462,6 +462,7 @@ function deployBlockReason(app) {
   if (onRemote(app, "x") === "") return "Invalid remote"
   if (destinationFlag(app) === null) return "Invalid destination name"
   if (!app.local || !/^[0-9a-f]{40}$/.test(app.local.headSha || "")) return "Current checkout revision is unknown; refresh first"
+  if (!/^[0-9a-f]{64}$/.test(app.local.fingerprint || "")) return "Deployment settings could not be recorded; refresh first"
   if (!secretsReady(app)) return secretsText(app) || "Secrets check did not complete; refresh first"
   return ""
 }
@@ -470,7 +471,8 @@ function deployPreview(app) {
   if (!app || !app.local) return "Checkout unknown"
   var local = app.local
   var hosts = app.deployHosts && app.deployHosts.length ? app.deployHosts.join(", ") : hostOf(app)
-  var lines = ["Deploy " + app.name + " to " + hosts + "?",
+  var lines = ["Deploy " + app.name + "?",
+    "Only this app is deployed, to " + hosts + ".", "",
     "Checkout: " + (local.currentBranch || "detached HEAD") + " · " + local.headShort,
     local.headSubject || ""]
   if (app.destination) lines.push("Destination: " + app.destination)
@@ -486,7 +488,9 @@ function deployPreview(app) {
   }
   if (unpushed(app) > 0) lines.push(unpushed(app) + " commit(s) are not on origin/" + app.branch + ".")
   if (isDirty(app)) lines.push("Uncommitted changes present. The default Git build excludes them; a local build context may include them.")
-  lines.push("", deployCommandFor(app))
+  // Without the ssh wrapper: "Runs on" has said where, and the rest of it is
+  // the same for every app. Copy command gives the whole line.
+  lines.push("", deployCommandFor(Object.assign({}, app, { remote: "" })))
   return lines.join("\n")
 }
 
@@ -496,6 +500,33 @@ function logsCommandFor(app) {
   var flag = destinationFlag(app)
   if (flag === null) return ""
   return onRemote(app, "cd " + app.repo + " && set -a && . " + app.env + " && set +a && kamal app logs -f" + flag)
+}
+
+// What an opened row offers, the first being where the keyboard starts. Deploy
+// can be first because it only asks: the confirmation starts on Cancel.
+function rowActions(app) {
+  if (!app) return []
+  var actions = healthOnly(app) ? [] : [
+    { kind: "deploy", text: "Deploy " + app.name + "…" },
+    { kind: "logs", text: "Logs" },
+    { kind: "copy", text: "Copy command" }
+  ]
+  if (isSafeUrl(app.url)) actions.push({ kind: "open", text: "Open site" })
+  return actions
+}
+
+// Which row is open, by what it is and not where it is: a refresh or a config
+// reorder must not leave the buttons under another app.
+function rowKey(app) {
+  return app ? deploymentKey(app) + "\u0000" + app.name : ""
+}
+
+// Names every app being deployed, for the top of the panel.
+function activeText(deployments) {
+  return Object.keys(deployments || {}).map(function(key) { return deployments[key] })
+    .filter(deploymentActive)
+    .map(function(d) { return deploymentLabel(d) + ": " + sanitize(d.name) + (d.remote ? " on " + sanitize(d.remote) : "") })
+    .join(" · ")
 }
 
 function deploymentActive(deployment) {

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -64,6 +65,7 @@ if sys.argv[-2] == 'gone': sys.exit(255)
 os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {{'HOME': {str(far)!r}, 'PATH': '/usr/bin:/bin'}})
 ''')
     fake_ssh.chmod(0o755)
+    shutil.copy2(ROOT / "bin/kamal-fingerprint", bindir / "kamal-fingerprint")
     os.environ["XDG_RUNTIME_DIR"] = str(runtime)
     os.environ["PATH"] = str(bindir) + ":/usr/bin:/bin"
     api = runpy.run_path(str(helper))
@@ -81,7 +83,15 @@ os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {{'HOME': {str(far)!r}, 'PATH':
                health=dict(checked=True, ok=True, code=200, error=""),
                deployed=dict(roles=[dict(name="web", hosts=[dict(host="root@one", error="", running=1, versions=[sha]),
                                                           dict(host="root@two", error="", running=1, versions=[sha])])]))
-    key = api["snapshot"](app)["key"]
+
+    def checked(target):
+        """The app as a status check would report it right now."""
+        target["local"]["fingerprint"] = subprocess.check_output(
+            [str(bindir / "kamal-fingerprint"), str(repo), str(env)], text=True).strip()
+        return target
+
+    env.write_text("TOKEN=fixture-credential-do-not-store\n")
+    key = api["snapshot"](checked(app))["key"]
 
     def state():
         with api["Store"]() as store:
@@ -96,7 +106,7 @@ os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {{'HOME': {str(far)!r}, 'PATH':
     def launch(mode="success"):
         env.write_text(f"TOKEN=fixture-credential-do-not-store\nMODE={mode}\n")
         marker.unlink(missing_ok=True)
-        result = api["start"](app)
+        result = api["start"](checked(app))
         assert result["phase"] == "launching"
         return result
 
@@ -159,7 +169,7 @@ os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {{'HOME': {str(far)!r}, 'PATH':
     assert staging_key != key
     env.write_text("TOKEN=fixture-credential-do-not-store\n")
     marker.unlink(missing_ok=True)
-    assert api["start"](staging)["destination"] == "staging"
+    assert api["start"](checked(staging))["destination"] == "staging"
 
     def staging_state():
         with api["Store"]() as store:
@@ -184,6 +194,9 @@ os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {{'HOME': {str(far)!r}, 'PATH':
     # The same deployment on a control host, found through the shim directory.
     (shims / "kamal").symlink_to(fake)
     env.write_text("TOKEN=fixture-credential-do-not-store\n")
+    text = api["banner"](dict(name="One\x1b[2J", sha=sha, remote="control", destination="staging",
+                             expected=dict(deployHosts=["web"])))
+    assert "Deploying One[2J only" in text and sha[:7] in text and "control" in text and "\x1b" not in text
     keys = {key}
     for host, destination, phase in (("control", "staging", "verifying"), ("gone", "", "failed")):
         remote_app = dict(copy.deepcopy(app), remote=host, destination=destination)
@@ -191,7 +204,7 @@ os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {{'HOME': {str(far)!r}, 'PATH':
         assert remote_key not in keys | {staging_key}
         keys.add(remote_key)
         marker.unlink(missing_ok=True)
-        assert api["start"](remote_app)["remote"] == host
+        assert api["start"](checked(remote_app))["remote"] == host
 
         def remote_state():
             with api["Store"]() as store:
@@ -229,6 +242,79 @@ os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {{'HOME': {str(far)!r}, 'PATH':
     assert not marker.exists()
     git("checkout", "-q", "--detach", sha)
     print("ok - changed HEAD blocks the real runner before the fake Kamal command", flush=True)
+
+    # Everything a deploy depends on outside the commit, changed between the
+    # check and the launch. None may reach Kamal, here or on a control host.
+    (repo / "config").mkdir()
+    (repo / ".kamal").mkdir()
+    (repo / ".gitignore").write_text("/config/master.key\n/log\n")
+    (repo / "config/deploy.yml").write_text("service: x\n")
+    (repo / "config/deploy.staging.yml").write_text("servers: [a]\n")
+    (repo / "config/master.key").write_text("k" * 32)
+    (repo / ".kamal/secrets").write_text("TOKEN=$TOKEN\n")
+    (repo / "Dockerfile").write_text("FROM one\n")
+    (repo / "log").mkdir()
+    env.write_text("TOKEN=fixture-credential-do-not-store\n")
+    sourced = root / "sourced"
+
+    def same_size(path):
+        """Same length and same modification time: only the change time tells."""
+        before = path.stat()
+        path.write_text(path.read_text()[::-1])
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    def replace_env():
+        new = root / "new.env"
+        new.write_text(f"TOKEN=other\ntouch {sourced}\n")
+        os.replace(new, env)
+
+    changes = {
+        "env file replaced": replace_env,
+        "deploy.yml edited": lambda: (repo / "config/deploy.yml").write_text("service: y\n"),
+        "destination config edited": lambda: (repo / "config/deploy.staging.yml").write_text("servers: [b]\n"),
+        "secrets edited in place": lambda: same_size(repo / ".kamal/secrets"),
+        "ignored master.key edited": lambda: same_size(repo / "config/master.key"),
+        "hook added": lambda: (repo / ".kamal/pre-deploy").write_text("#!/bin/sh\n"),
+        "working tree edited": lambda: (repo / "Dockerfile").write_text("FROM two\n"),
+    }
+    for index, (label, change_it) in enumerate(changes.items()):
+        target = checked(dict(copy.deepcopy(app), remote="control" if index % 2 else ""))
+        target_key = api["snapshot"](target)["key"]
+        marker.unlink(missing_ok=True)
+        change_it()
+        api["start"](target)
+
+        def target_state():
+            with api["Store"]() as store:
+                return store.get(target_key)
+
+        wait_for(lambda: target_state()["phase"] not in ("launching", "running"))
+        record = target_state()
+        assert record["phase"] == "failed" and record["exitCode"] == 75, (label, record)
+        assert "nothing deployed" in record["reason"] and not marker.exists(), label
+        assert not sourced.exists(), "a changed env file was run"
+        (runtime / "omarchy-kamal" / (target_key + ".json")).unlink()
+    # An env file that changes the settings while it is being loaded.
+    env.write_text(f"TOKEN=fixture-credential-do-not-store\necho 'service: z' > {repo}/config/deploy.yml\n")
+    marker.unlink(missing_ok=True)
+    api["start"](checked(app))
+    wait_for(lambda: state()["phase"] == "failed")
+    assert state()["exitCode"] == 75 and not marker.exists()
+    # What a deploy does not depend on may change freely.
+    env.write_text("TOKEN=fixture-credential-do-not-store\n")
+    target = checked(copy.deepcopy(app))
+    (repo / "log/production.log").write_text("noise\n")
+    api["start"](target)
+    wait_for(lambda: state()["phase"] == "verifying" and marker.exists())
+    assert observed()["phase"] == "succeeded"
+    for missing in ("", "zz", None):
+        try:
+            api["snapshot"](dict(app, local=dict(headSha=sha, fingerprint=missing or "")))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a deployment without recorded settings was accepted")
+    print("ok - settings changed after the check stop the deploy before Kamal, locally and on a control host", flush=True)
 
     launch("slow")
     wait_for(lambda: marker.exists() and state()["phase"] == "running")

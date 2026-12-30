@@ -17,6 +17,9 @@ Panel {
 
   property int selectedIndex: 0
   property bool cursorActive: false
+  // The row whose buttons are showing, and which button the keyboard is on.
+  property string openKey: ""
+  property int actionIndex: 0
   property string confirmKind: ""
   property var confirmApp: null
 
@@ -63,7 +66,13 @@ Panel {
   function moveCursor(dx, dy) {
     cursorActive = true
     ensureCursor()
-    if (dy === 0) return
+    if (dy === 0) {
+      var item = selectedItem()
+      if (!item || !isOpen(item.app)) return
+      actionIndex = Math.max(0, Math.min(Model.rowActions(item.app).length - 1, actionIndex + dx))
+      return
+    }
+    openKey = ""
     selectedIndex = Math.max(0, Math.min(items.length - 1, selectedIndex + dy))
     scrollCursorIntoView()
   }
@@ -72,7 +81,40 @@ Panel {
     ensureCursor()
     var item = selectedItem()
     if (!item) return
-    if (item.kind === "app") kamal.openApp(item.app)
+    if (item.kind !== "app") return
+    if (!isOpen(item.app)) { toggleRow(item.index); return }
+    var action = Model.rowActions(item.app)[actionIndex]
+    if (action) runAction(action.kind, item.index)
+  }
+
+  function isOpen(app) {
+    return openKey !== "" && openKey === Model.rowKey(app)
+  }
+
+  function toggleRow(index) {
+    var a = appAt(index)
+    if (!a) return
+    cursorActive = true
+    selectedIndex = index
+    actionIndex = 0
+    openKey = isOpen(a) ? "" : Model.rowKey(a)
+    scrollCursorIntoView()
+  }
+
+  function runAction(kind, index) {
+    var a = appAt(index)
+    if (!a) return
+    if (kind === "open") kamal.openApp(a)
+    else if (kind === "logs") kamal.logs(a)
+    else if (kind === "copy") kamal.copyDeployCommand(a)
+    else if (kind === "deploy") askDeploy(index)
+  }
+
+  function runOnSelected(kind) {
+    var item = selectedItem()
+    if (!item || item.kind !== "app") return
+    if (!cursorActive) { kamal.note("Choose an app first"); return }
+    if (Model.rowActions(item.app).some(function(a) { return a.kind === kind })) runAction(kind, item.index)
   }
 
   function askDeploy(index) {
@@ -86,11 +128,6 @@ Panel {
     confirmKind = "deploy"
     // Cancel first: the other button restarts a live site.
     confirmDialog.selectedIndex = 0
-  }
-
-  function askDeploySelected() {
-    var item = selectedItem()
-    if (item && item.kind === "app") askDeploy(item.index)
   }
 
   function cancelConfirm() {
@@ -132,6 +169,7 @@ Panel {
 
   onOpenedChanged: if (opened) {
     cursorActive = false
+    openKey = ""
     cancelConfirm()
     if (panelFlick) panelFlick.contentY = 0
     kamal.refresh(false)
@@ -213,9 +251,11 @@ Panel {
       onTextKey: function(t) {
         if (t === "r") kamal.refresh(false)
         else if (t === "f") kamal.refresh(true)
-        else if (t === "d") root.askDeploySelected()
-        else if (t === "l") { var sl = root.selectedItem(); if (sl && sl.kind === "app") kamal.logs(sl.app) }
-        else if (t === "y") { var s = root.selectedItem(); if (s && s.kind === "app") kamal.copyDeployCommand(s.app) }
+        // Not l: the key catcher takes h and l for left and right.
+        else if (t === "d") root.runOnSelected("deploy")
+        else if (t === "t") root.runOnSelected("logs")
+        else if (t === "y") root.runOnSelected("copy")
+        else if (t === "o") root.runOnSelected("open")
         else if (t === "e") kamal.openConfig()
       }
 
@@ -230,7 +270,7 @@ Panel {
           id: hero
           width: parent.width
           title: "Kamal"
-          meta: kamal.headline
+          meta: Model.activeText(kamal.deployments) || kamal.headline
           foreground: root.heroColor
           fontFamily: root.fontFamily
           iconComponent: Component {
@@ -386,7 +426,7 @@ Panel {
 
         Text {
           width: parent.width
-          text: "enter open · d deploy · l logs · y copy · f fetch · e edit config"
+          text: "Click an app to open, deploy or see its logs\nr refresh · f fetch · e edit config"
           textFormat: Text.PlainText
           color: Qt.darker(root.dim, 1.15)
           font.family: root.fontFamily
@@ -427,7 +467,16 @@ Panel {
 
     hasCursor: root.cursorActive && root.selectedIndex === appIndex
     foreground: root.foreground
+    current: rowOpen
     implicitHeight: appContent.implicitHeight + Style.space(12)
+      + (rowOpen ? actionColumn.implicitHeight + Style.space(8) : 0)
+
+    readonly property bool rowOpen: root.isOpen(app)
+    readonly property string blockReason: Model.healthOnly(app) ? "" : Model.deployBlockReason(app)
+
+    // The buttons are laid out after the row opens, so this is when the row's
+    // full height is known and the last row can be brought fully into view.
+    onImplicitHeightChanged: if (rowOpen) root.scrollCursorIntoView()
 
     onAppIndexChanged: if (appIndex >= 0) root.registerRow(appIndex, appRow)
 
@@ -435,15 +484,59 @@ Panel {
       anchors.fill: parent
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
-      acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
       onEntered: {
+        // An open row stays the target until it is closed, so a pointer that
+        // drifts over a neighbour cannot redirect a key to it.
+        if (root.openKey !== "") return
         root.cursorActive = true
         root.selectedIndex = appRow.appIndex
       }
-      onClicked: function(mouse) {
-        if (mouse.button === Qt.RightButton) root.askDeploy(appRow.appIndex)
-        else if (mouse.button === Qt.MiddleButton) kamal.copyDeployCommand(appRow.app)
-        else kamal.openApp(appRow.app)
+      onClicked: root.toggleRow(appRow.appIndex)
+    }
+
+    Column {
+      id: actionColumn
+      visible: appRow.rowOpen
+      anchors.top: appContent.bottom
+      anchors.topMargin: Style.space(8)
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.leftMargin: Style.space(23)
+      anchors.rightMargin: Style.space(8)
+      spacing: Style.space(6)
+
+      Flow {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Repeater {
+          model: appRow.rowOpen ? Model.rowActions(appRow.app) : []
+          Button {
+            required property var modelData
+            required property int index
+            readonly property bool blocked: modelData.kind === "deploy" && appRow.blockReason !== ""
+            text: modelData.text
+            bordered: true
+            hasCursor: root.actionIndex === index
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            opacity: blocked ? 0.5 : 1
+            onHovered: function(isHovered) { if (isHovered) root.actionIndex = index }
+            onClicked: root.runAction(modelData.kind, appRow.appIndex)
+          }
+        }
+      }
+
+      Text {
+        visible: appRow.blockReason !== ""
+        width: parent.width
+        text: "Cannot deploy: " + appRow.blockReason
+        textFormat: Text.PlainText
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
       }
     }
 
@@ -451,7 +544,8 @@ Panel {
       id: appContent
       anchors.left: parent.left
       anchors.right: parent.right
-      anchors.verticalCenter: parent.verticalCenter
+      anchors.top: parent.top
+      anchors.topMargin: Style.space(6)
       anchors.leftMargin: Style.space(8)
       anchors.rightMargin: Style.space(8)
       spacing: Style.space(9)
