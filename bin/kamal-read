@@ -264,8 +264,195 @@ def cmd_config(path):
     out({"ok": True, "error": "", "remote": remote[:400], "apps": clean})
 
 
-def cmd_names(path, want_literals):
-    """The variable NAMES a shell-syntax file defines, and how it defines them.
+# Variables that make a shell, the loader or an interpreter read another file.
+LOADERS = re.compile(r"(?:BASH_ENV|ENV|LD_\w+|RUBYOPT|RUBYLIB|PYTHONPATH|PYTHONSTARTUP|NODE_OPTIONS|GIT_\w+)$")
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+BLANK = re.compile(r"(?:[ \t]|\\\n)*")
+REFERENCE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+class Dynamic(Exception):
+    """The file does something other than assign plain values."""
+
+
+def plain_assignments(text):
+    """The names an env file defines, if assigning values is all it does.
+
+    A deploy sources this file, so it is a program: `source other.env`,
+    `$(cat elsewhere)` or `[ -f x ] && . x` would bring in input the
+    confirmation never saw. This accepts the small language that cannot:
+    NAME=value, optionally exported, with quoting, and references to names the
+    file has already defined. Everything else raises, with the line number and
+    nothing from the line.
+    """
+    names, at, end = [], 0, len(text)
+
+    def stop(position):
+        raise Dynamic(text.count("\n", 0, position) + 1)
+
+    def reference(position):
+        match = REFERENCE.match(text, position)
+        if not match or (match.group(1) or match.group(2)) not in names:
+            stop(position)
+        return match.end()
+
+    def value(position):
+        while position < end:
+            char = text[position]
+            if char == "'":
+                close = text.find("'", position + 1)
+                if close < 0:
+                    stop(position)
+                position = close + 1
+            elif char == '"':
+                opened, position = position, position + 1
+                while position < end and text[position] != '"':
+                    if text[position] == "\\":
+                        position += 2
+                    elif text[position] == "`":
+                        stop(position)
+                    elif text[position] == "$" and re.match(r"[A-Za-z0-9_{(\[@*#?$!-]", text[position + 1:position + 2]):
+                        position = reference(position)
+                    else:
+                        position += 1
+                if position >= end:
+                    stop(opened)
+                position += 1
+            elif char == "\\":
+                position += 2
+            elif char == "$":
+                position = reference(position)
+            elif char in " \t\n;":
+                break
+            elif char in "&|<>()`":
+                stop(position)
+            else:
+                position += 1
+        return min(position, end)
+
+    if "\0" in text:
+        stop(text.index("\0"))
+    while at < end:
+        at = BLANK.match(text, at).end()
+        if at >= end:
+            break
+        if text[at] in "\n;":
+            at += 1
+            continue
+        if text[at] == "#":
+            at = text.find("\n", at)
+            if at < 0:
+                break
+            continue
+        # The two builtins an env file may name, and only in their plain forms.
+        allexport = re.compile(r"set [-+]a(?=[ \t]*(?:[\n;]|$))").match(text, at)
+        if allexport:
+            at = allexport.end()
+            continue
+        start, exported = at, re.compile(r"export[ \t]+").match(text, at)
+        if exported:
+            at = exported.end()
+        assigned = False
+        while at < end and text[at] not in "\n;#":
+            word = NAME.match(text, at)
+            if not word:
+                stop(at)
+            at = word.end()
+            if text[at:at + 1] == "=":
+                if LOADERS.match(word.group()):
+                    stop(start)
+                at = value(at + 1)
+                names.append(word.group())
+                assigned = True
+            elif not (exported and word.group() in names):
+                stop(start)
+            # A word straight after a value would be a command.
+            after = BLANK.match(text, at).end()
+            if after == at and at < end and text[at] not in "\n;":
+                stop(at)
+            at = after
+        if not assigned and not exported:
+            stop(start)
+    return names
+
+
+READERS = {"cat", "head", "tail", "source", ".", "sh", "bash", "zsh", "dash", "ruby", "python", "python3", "node", "perl",
+           "env", "eval", "exec", "xargs", "sed", "awk", "grep", "cut", "base64", "jq", "yq"}
+
+
+def reads_elsewhere(text):
+    """Whether .kamal/secrets runs a command on a file the deploy cannot vouch for.
+
+    `$(cat config/master.key)` is covered by the fingerprint. A command that
+    asks a credential store, `$(gh auth token)` or `$(op read op://...)`, names
+    what it wants on a line that is covered. A file anywhere else is neither.
+    """
+    def covered(word):
+        word = word[2:] if word.startswith("./") else word
+        return word.startswith(("config/", ".kamal/")) and ".." not in word.split("/")
+
+    text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    text = text.replace("\\\n", " ")
+    at = text.find("$(")
+    while at >= 0:
+        # To the parenthesis that closes it, on whichever line that is. One that
+        # never closes runs to the end, which only makes this stricter.
+        depth, close = 1, at + 2
+        while close < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[close], 0)
+            close += 1
+        body, at = text[at + 2:close], text.find("$(", close)
+        for command in re.split(r"[|;&`()\n]+", body):
+            if re.search(r"<\s*(?!\s*(?:\./)?(?:config|\.kamal)/)", command):
+                return True
+            words = [w for w in re.split(r"[\s'\"<>=]+", command) if w]
+            if not words:
+                continue
+            program, rest = words[0], words[1:]
+            if program.startswith(("~", "./", "../", "$HOME", "${HOME")) and not covered(program):
+                return True
+            if program.startswith("/") and not program.startswith(("/usr/", "/bin/", "/opt/")):
+                return True
+            reader = program.rsplit("/", 1)[-1] in READERS
+            for word in rest:
+                pathlike = word.startswith(("/", "~", "./", "../", "$HOME", "${HOME")) or ".." in word.split("/")
+                if (pathlike or (reader and not word.startswith("-"))) and not covered(word):
+                    return True
+    return False
+
+
+ERB_TAG = re.compile(r"<%(?!%)(.*?)%>", re.S)
+ERB_ENV = re.compile(r"""[=-]*\s*ENV(?:\.fetch\(\s*(["'])(\w+)\1\s*\)|\[\s*(["'])(\w+)\3\s*\])\s*-?""")
+
+
+def erb_inputs(text):
+    """(the ENV names deploy.yml's ERB asks for, whether it does anything else)."""
+    names, other = set(), False
+    for tag in ERB_TAG.findall(text):
+        if tag.startswith("#"):
+            continue
+        match = ERB_ENV.fullmatch(tag)
+        if match:
+            names.add(match.group(2) or match.group(4))
+        else:
+            other = True
+    return names, other
+
+
+def cmd_env_names(path):
+    data, mode = read_bounded(path, LIMITS["names"])
+    text = decode(data, path)
+    try:
+        names = plain_assignments(text)
+    except Dynamic as where:
+        fail("env file line %s is not a plain NAME=value; a deploy cannot confirm what it loads" % where)
+    if len(set(names)) > MAX_NAMES:
+        fail("env file defines more than %d names" % MAX_NAMES)
+    out({"ok": True, "error": "", "mode": "%o" % mode, "required": [], "defined": sorted(set(names))})
+
+
+def cmd_secret_names(path):
+    """The variable NAMES .kamal/secrets defines and needs.
 
     Kamal evaluates .kamal/secrets as shell, so each line is one of three
     things: NAME=$NAME or NAME=${OTHER} must come from the deploying
@@ -274,6 +461,9 @@ def cmd_names(path, want_literals):
     """
     data, mode = read_bounded(path, LIMITS["names"])
     text = decode(data, path)
+
+    if reads_elsewhere(text):
+        fail("%s reads a file outside config/ and .kamal/; a deploy cannot confirm it" % os.path.basename(path))
 
     required, defined, literals = [], [], 0
     for line in text.splitlines():
@@ -303,8 +493,7 @@ def cmd_names(path, want_literals):
         "required": sorted(set(required)),
         "defined": sorted(set(defined)),
     }
-    if want_literals:
-        payload["literals"] = literals
+    payload["literals"] = literals
     out(payload)
 
 
@@ -341,9 +530,16 @@ def check_expansion(node, path):
                     stack.append((part, depth + 1))
 
 
+# What the ERB in every deploy.yml read so far depends on.
+ERB = {"names": set(), "other": False}
+
+
 def load_yaml(path):
     data, _ = read_bounded(path, LIMITS["deploy-yml"])
     text = decode(data, path)
+    names, other = erb_inputs(text)
+    ERB["names"] |= names
+    ERB["other"] |= other
     try:
         import yaml
     except ImportError:
@@ -440,6 +636,9 @@ def cmd_deploy_yml(path, destination_path=None):
         "proxySsl": proxy.get("ssl", False) is True,
         "healthPath": health_path,
         "sshUser": str(ssh.get("user") or "root")[:64],
+        # Not evaluated here, but Kamal will.
+        "erbNames": sorted(ERB["names"])[:MAX_NAMES],
+        "erbOther": ERB["other"],
     })
 
 
@@ -454,9 +653,9 @@ def main():
     elif verb == "deploy-yml":
         cmd_deploy_yml(path, sys.argv[3] if len(sys.argv) > 3 else None)
     elif verb == "secret-names":
-        cmd_names(path, want_literals=True)
+        cmd_secret_names(path)
     elif verb == "env-names":
-        cmd_names(path, want_literals=False)
+        cmd_env_names(path)
     else:
         fail("unknown subcommand: %s" % verb)
 

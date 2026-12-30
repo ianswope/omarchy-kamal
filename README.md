@@ -95,7 +95,15 @@ The deploy confirmation shows the current checkout branch (or detached HEAD), SH
 
 The confirmation holds a snapshot of the selected app. Before Kamal starts, the terminal command checks that HEAD still matches the confirmed SHA **and that nothing else the deploy depends on has changed since the status check behind the confirmation**: the env file, everything under `config/` and `.kamal/` (including ignored files such as `config/master.key`), and every file Git reports as changed or untracked. It checks before loading the env file and again after. On any difference it deploys nothing and asks you to refresh and confirm again.
 
-That comparison is one digest of file metadata (inode, mode, owner, size, modification and change times), made by `bin/kamal-fingerprint`. No file is opened for it, so it contains nothing derived from a credential. It does not follow what those files refer to elsewhere, such as another file your env file sources, and it is a check at launch and not a lock: avoid changing the checkout while Kamal is running.
+That comparison is one digest of file metadata (inode, mode, owner, size, modification and change times), made by `bin/kamal-fingerprint`. No file is opened for it, so it contains nothing derived from a credential. It is a check at launch and not a lock: avoid changing the checkout while Kamal is running.
+
+Those files must not bring in others that the fingerprint does not cover, so a deploy is refused when they do:
+
+* **The env file** may only assign values: `NAME=value`, with or without `export` and quotes, and references to names it has already defined. A line that sources a file, runs a command or uses `$(...)` blocks the deploy. So does a variable that makes a shell or interpreter load a file, such as `BASH_ENV` or `RUBYOPT`.
+* **`.kamal/secrets`** may read files under `config/` and `.kamal/`, as in `$(cat config/master.key)`, and may ask a credential store, as in `$(gh auth token)` or `$(op read ...)`. Reading a file anywhere else blocks the deploy.
+* **ERB in `deploy.yml`** may only be `ENV["NAME"]` or `ENV.fetch("NAME")`, and the env file must define that name.
+
+What a credential store answers is not part of the confirmation. The command that asks is.
 
 ## Deployment results
 

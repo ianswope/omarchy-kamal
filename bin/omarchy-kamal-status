@@ -406,7 +406,7 @@ probe_app() {
   fi
 
   # --- what the app's own deploy.yml says ----------------------------------
-  local service="" roles_json="[]" proxy_host="" health_path="/up" ssh_user="root" cfg_err=""
+  local service="" roles_json="[]" proxy_host="" health_path="/up" ssh_user="root" cfg_err="" erb_names="[]" erb_other=false
   if [[ -z $repo ]]; then
     cfg_err="no repo configured"
   elif ! path_is_safe "$repo"; then
@@ -427,6 +427,8 @@ probe_app() {
       service=$("$JQ" -r '.service' <<<"$yml")
       roles_json=$("$JQ" -c '.roles' <<<"$yml")
       proxy_host=$("$JQ" -r '.proxyHost' <<<"$yml")
+      erb_names=$("$JQ" -c '.erbNames' <<<"$yml")
+      erb_other=$("$JQ" -r '.erbOther' <<<"$yml")
       health_path=$("$JQ" -r '.healthPath' <<<"$yml")
       ssh_user=$("$JQ" -r '.sshUser' <<<"$yml")
     fi
@@ -576,7 +578,10 @@ probe_app() {
     done
   fi
   if (( ${#secrets_files[@]} )); then
-    local secrets_doc required="[]"
+    # deploy.yml's ERB may ask for variables too, and those have to come from
+    # the env file: a value left over in the session is not what was confirmed.
+    local secrets_doc required="$erb_names"
+    [[ $erb_other == true ]] && s_err="deploy.yml runs Ruby other than ENV; a deploy cannot confirm what it reads"
     for secrets_file in "${secrets_files[@]}"; do
       secrets_doc=$(read_helper secret-names "$repo/.kamal/$secrets_file")
       if [[ -z $secrets_doc ]] || [[ $("$JQ" -r '.ok // false' <<<"$secrets_doc" 2>/dev/null) != true ]]; then

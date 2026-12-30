@@ -212,6 +212,24 @@ proxy:
     assert app["secrets"]["missing"] == ["ONLY_STAGING", "SHARED"], app["secrets"]
     print("ok - a destination merges its config, filters containers and checks both secrets files")
 
+    # --- inputs a deploy cannot confirm block it; monitoring carries on
+    base_yml = (repo / "config/deploy.yml").read_text()
+    host = {"root@stage-a": {"output": container("web") + container("web2")}}
+    def blocked_by(text):
+        checked = poll(host)
+        assert text in checked["secrets"]["error"] and not checked["secrets"]["checked"], checked["secrets"]
+        assert checked["deployed"]["sha"] == base
+    env.write_text("TOKEN=x\n. /elsewhere.env\n")
+    blocked_by("env file line 2")
+    env.write_text("TOKEN=x\nSHARED=x\nONLY_STAGING=x\n")
+    (repo / "config/deploy.yml").write_text(base_yml + "x: <%= File.read('y') %>\n")
+    blocked_by("deploy.yml runs Ruby")
+    (repo / "config/deploy.yml").write_text(base_yml + "x: <%= ENV.fetch('FROM_SESSION') %>\n")
+    assert poll(host)["secrets"]["missing"] == ["FROM_SESSION"]
+    (repo / "config/deploy.yml").write_text(base_yml)
+    assert poll(host)["secrets"] == dict(checked=True, missing=[], mode="600", literals=0, error="")
+    print("ok - inputs a deploy cannot confirm block it while monitoring carries on")
+
     configure("absent")
     app = poll({})
     assert "deploy.absent.yml" in app["configError"], app
