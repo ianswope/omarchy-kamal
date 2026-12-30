@@ -28,8 +28,10 @@ directory, which is the part another process can write to.
 """
 
 import errno
+import grp
 import json
 import os
+import pwd
 import re
 import stat
 import sys
@@ -76,6 +78,25 @@ def split_absolute(path):
     return parts
 
 
+def group_is_only_us(gid):
+    """Whether a group is this user's own private one, with nobody else in it.
+
+    Debian, Ubuntu and Fedora give each user a group of their own and a umask of
+    002, so ordinary directories there are group-writable and still writable by
+    one person. Both ways into a group count: its member list, and an account
+    that has it as its primary group. Anything unresolvable is not private.
+    """
+    if gid != os.getegid():
+        return False
+    try:
+        me = pwd.getpwuid(os.geteuid())
+        return (me.pw_gid == gid
+                and all(name == me.pw_name for name in grp.getgrgid(gid).gr_mem)
+                and all(user.pw_uid == me.pw_uid for user in pwd.getpwall() if user.pw_gid == gid))
+    except KeyError:
+        return False
+
+
 def check_directory(fd, shown, path):
     """A directory is only a boundary if nobody else can move what is under it."""
     info = os.fstat(fd)
@@ -95,7 +116,12 @@ def check_directory(fd, shown, path):
     # finally opened is what rejects those. Refusing sticky directories outright
     # would reject /tmp and every per-user directory beneath it while buying
     # nothing.
-    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+    #
+    # And unless the group that may write is ours alone, which is nobody else.
+    loose = info.st_mode & 0o022
+    if loose == 0o020 and group_is_only_us(info.st_gid):
+        loose = 0
+    if loose and not info.st_mode & stat.S_ISVTX:
         fail("directory %s is writable by others and not sticky (mode %o, in %s)"
              % (shown, stat.S_IMODE(info.st_mode), path))
 
@@ -230,7 +256,12 @@ def cmd_config(path):
                 fail("config field `%s` must be a string" % key)
             row[key] = str(value)[:400]
         clean.append(row)
-    out({"ok": True, "error": "", "apps": clean})
+    remote = doc.get("remote")
+    if remote is None:
+        remote = ""
+    if not isinstance(remote, str):
+        fail("config field `remote` must be a string")
+    out({"ok": True, "error": "", "remote": remote[:400], "apps": clean})
 
 
 def cmd_names(path, want_literals):

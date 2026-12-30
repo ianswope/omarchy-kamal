@@ -91,3 +91,20 @@ for (const destination of ['-x', 'a b', '$(id)', '../x']) {
   assert.notEqual(model.deployBlockReason({...app, destination}), '');
 }
 console.log('ok - destinations reach the commands and unsafe names do not');
+
+const remote = {...app, remote: 'control', destination: 'staging'};
+for (const command of [model.deployCommandFor(remote), model.logsCommandFor(remote)]) {
+  assert.match(command, /^ssh -t -- control '[^']*'$/);
+  assert.match(command, /mise\/shims.*cd \/tmp\/repo && set -a && \. \/tmp\/env.* -d staging'$/);
+}
+assert.match(model.deployPreview(remote), /Runs on: control/);
+assert.equal(model.deployBlockReason(remote), '');
+assert.notEqual(model.deploymentKey(remote), model.deploymentKey({...remote, remote: ''}));
+for (const name of ['-oProxyCommand=x', 'a b', "a'b", '$(id)']) {
+  assert.equal(model.deployCommandFor({...app, remote: name}), '');
+  assert.equal(model.logsCommandFor({...app, remote: name}), '');
+  assert.notEqual(model.deployBlockReason({...app, remote: name}), '');
+}
+assert.doesNotMatch(preview, /OLD CHECKOUT|Runs on/);
+assert.match(model.deployPreview({...app, local: {...app.local, checkoutBehind: 2}}), /OLD CHECKOUT: it lacks 2/);
+console.log('ok - a control host wraps the commands, and a checkout behind origin is called out');

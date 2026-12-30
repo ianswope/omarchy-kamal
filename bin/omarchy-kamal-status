@@ -50,6 +50,7 @@ CAT=/usr/bin/cat
 SLEEP=/usr/bin/sleep
 ENV=/usr/bin/env
 SETSID=/usr/bin/setsid
+TAR=/usr/bin/tar
 BASH=/usr/bin/bash
 
 # --------------------------------------------- one re-exec, and then we own it
@@ -186,6 +187,8 @@ trap 'cleanup $?' EXIT
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5)
 SSH_DEADLINE=12
+# Under HARD_DEADLINE, so a silent control host is reported and not just killed.
+REMOTE_DEADLINE=80
 CURL_DEADLINE=8
 # The box's answer is remote data. Capped at the producer, as cap + 1, so an
 # overrun is detected rather than silently truncated into a plausible answer.
@@ -300,6 +303,49 @@ if [[ ! $count =~ ^[0-9]+$ ]] || (( count == 0 )); then
     '{ok: true, error: "", configured: false, configPath: $config, now: 0, apps: []}'
   exit 0
 fi
+
+# ------------------------------------------------------------ the control host
+#
+# `remote` names the machine that holds the checkouts, the env files and the
+# keys to the servers. The whole check then runs THERE, because every path in
+# the app list is a path on that machine. This script and its two helpers are
+# sent along on stdin with the app list, into a private directory that is
+# removed when the run ends, so nothing has to be installed on the far side or
+# kept at the same version. The list that is sent carries no `remote`, so the
+# copy cannot hand the work on again.
+run_on_remote() {
+  local remote="$1" remote_cmd document rc error
+  ssh_target_is_safe "$remote" || fail_json "refusing a remote with unexpected characters"
+  tmpdir=$("$MKTEMP" -d) || fail_json "could not create a temporary directory"
+  "$JQ" -c '{apps: .apps}' <<<"$CONFIG_DOC" >"$tmpdir/kamal.json" || fail_json "could not prepare the app list"
+
+  # DO_FETCH is exactly 0 or 1. Everything else here is a constant.
+  # shellcheck disable=SC2016 # expanded by the remote shell, not this one
+  remote_cmd='umask 077; d=$(/usr/bin/mktemp -d) || exit 1; trap '\''/usr/bin/rm -rf -- "$d"'\'' EXIT
+/usr/bin/tar -xf - -C "$d" && /usr/bin/bash -- "$d/omarchy-kamal-status" "$d/kamal.json" '"$DO_FETCH"
+  document=$("$TAR" -cf - -C "$HERE" omarchy-kamal-status kamal-read kamal-containers.jq -C "$tmpdir" kamal.json \
+    | "$TIMEOUT" --foreground -k 2 "$REMOTE_DEADLINE" "$SSH" "${SSH_OPTS[@]}" \
+        -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -- "$remote" \
+        "/usr/bin/bash -c $(shell_quote "$remote_cmd")" 2>"$tmpdir/error" \
+    | "$HEAD" -c $((OUTPUT_MAX + 1)))
+  rc=$?
+  if (( ${#document} > OUTPUT_MAX )); then
+    fail_json "status from $remote exceeds ${OUTPUT_MAX} bytes"
+  elif (( rc == 124 )); then
+    fail_json "$remote did not answer in time"
+  elif (( rc != 0 )) || ! "$JQ" -e '(.ok | type) == "boolean" and (.apps | type) == "array"' >/dev/null 2>&1 <<<"$document"; then
+    error=$("$HEAD" -c 160 "$tmpdir/error" | "$TR" '\r\n' '  ')
+    fail_json "could not check apps on $remote (exit $rc): ${error:-no usable answer}"
+  fi
+  # `now` is this machine's clock, taken before the check began: deployment
+  # tracking compares it with times recorded here.
+  "$JQ" -c --arg remote "$remote" --arg config "$CONFIG" --argjson now "$(int_or "$NOW" 0)" \
+    '.configPath = $config | .now = $now | .remote = $remote | .apps |= map(.remote = $remote)' <<<"$document"
+  exit 0
+}
+
+REMOTE=$("$JQ" -r '.remote // ""' <<<"$CONFIG_DOC")
+[[ -n $REMOTE ]] && run_on_remote "$REMOTE"
 
 # ------------------------------------------------------------- per-app probes
 
@@ -463,7 +509,7 @@ probe_app() {
 
   # --- local side: what is pushed, what is not, what is uncommitted --------
   local o_sha="" head_sha="" behind=-1 unpushed=-1 fetched=0 dirty=false l_err="" d_when=""
-  local current_branch="" head_subject="" to_deploy=-1 removed=-1
+  local current_branch="" head_subject="" to_deploy=-1 removed=-1 checkout_behind=-1
   if [[ -n $repo ]] && "$GIT" -C "$repo" rev-parse --git-dir >/dev/null 2>&1; then
     # The only git call that touches the network, so the only one that can
   # hang; the rest are local object reads. -k so the kill follows if it
@@ -486,6 +532,8 @@ probe_app() {
         d_when=$("$GIT" -C "$repo" log -1 --format=%cI "$d_sha" 2>/dev/null)
       fi
       [[ -n $head_sha ]] && unpushed=$(int_or "$("$GIT" -C "$repo" rev-list --count "origin/$branch..HEAD" 2>/dev/null)" -1)
+      # A deploy ships the checkout, so pushed commits it lacks are left out.
+      [[ -n $head_sha ]] && checkout_behind=$(int_or "$("$GIT" -C "$repo" rev-list --count "HEAD..origin/$branch" 2>/dev/null)" -1)
     else
       l_err="no origin/$branch in $repo"
     fi
@@ -558,6 +606,7 @@ probe_app() {
     --argjson hosts "$hosts_json" --argjson deployHosts "$deploy_hosts" --argjson versions "$versions_json" \
     --arg currentBranch "$current_branch" --arg headSubject "$head_subject" \
     --argjson toDeploy "$to_deploy" --argjson removed "$removed" \
+    --argjson checkoutBehind "$checkout_behind" \
     --arg host "$host" --arg envfile "$envfile" --arg cfgErr "$cfg_err" \
     --argjson hChecked "$h_checked" --argjson hCode "$(int_or "$h_code" 0)" \
     --argjson hMs "$(int_or "$h_ms" 0)" --arg hErr "$h_err" \
@@ -579,7 +628,7 @@ probe_app() {
       local: {originSha: $oSha, originShort: ($oSha | .[0:7]),
               headSha: $headSha, headShort: ($headSha | .[0:7]),
               currentBranch: $currentBranch, headSubject: $headSubject,
-              toDeploy: $toDeploy, removed: $removed,
+              toDeploy: $toDeploy, removed: $removed, checkoutBehind: $checkoutBehind,
               behind: $behind, unpushed: $unpushed, dirty: $dirty,
               fetchedAt: $fetched, error: $lErr},
       secrets: {checked: $sChecked, missing: $sMissing, mode: $sMode,

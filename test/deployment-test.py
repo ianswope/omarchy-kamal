@@ -48,7 +48,22 @@ sys.exit(23 if mode == 'fail' else 0)
     fake.chmod(0o755)
     helper = bindir / "kamal-deploy"
     helper.write_text((ROOT / "bin/kamal-deploy").read_text().replace(
-        'TERMINAL = "/usr/bin/omarchy-launch-floating-terminal-with-presentation"', f'TERMINAL = {str(terminal)!r}'))
+        'TERMINAL = "/usr/bin/omarchy-launch-floating-terminal-with-presentation"', f'TERMINAL = {str(terminal)!r}').replace(
+        'SSH = "/usr/bin/ssh"', f'SSH = {str(bindir / "ssh")!r}'))
+    # sshd's side of it: the last argument is one string for a login shell, and
+    # HOME there has a mise shim that is not on PATH.
+    far = root / "far"
+    shims = far / ".local/share/mise/shims"
+    shims.mkdir(parents=True)
+    ssh_args = root / "ssh-args"
+    fake_ssh = bindir / "ssh"
+    fake_ssh.write_text(f'''#!/usr/bin/python3 -I
+import json, os, pathlib, sys
+pathlib.Path({str(ssh_args)!r}).write_text(json.dumps(sys.argv[1:]))
+if sys.argv[-2] == 'gone': sys.exit(255)
+os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {{'HOME': {str(far)!r}, 'PATH': '/usr/bin:/bin'}})
+''')
+    fake_ssh.chmod(0o755)
     os.environ["XDG_RUNTIME_DIR"] = str(runtime)
     os.environ["PATH"] = str(bindir) + ":/usr/bin:/bin"
     api = runpy.run_path(str(helper))
@@ -165,6 +180,42 @@ sys.exit(23 if mode == 'fail' else 0)
             raise AssertionError("unsafe destination was accepted")
     (runtime / "omarchy-kamal" / (staging_key + ".json")).unlink()
     print("ok - destinations deploy with -d and keep separate records", flush=True)
+
+    # The same deployment on a control host, found through the shim directory.
+    (shims / "kamal").symlink_to(fake)
+    env.write_text("TOKEN=fixture-credential-do-not-store\n")
+    keys = {key}
+    for host, destination, phase in (("control", "staging", "verifying"), ("gone", "", "failed")):
+        remote_app = dict(copy.deepcopy(app), remote=host, destination=destination)
+        remote_key = api["snapshot"](remote_app)["key"]
+        assert remote_key not in keys | {staging_key}
+        keys.add(remote_key)
+        marker.unlink(missing_ok=True)
+        assert api["start"](remote_app)["remote"] == host
+
+        def remote_state():
+            with api["Store"]() as store:
+                return store.get(remote_key)
+
+        wait_for(lambda: remote_state()["phase"] == phase)
+        argv = json.loads(ssh_args.read_text())
+        assert argv[-3:-1] == ["--", host] and "-tt" in argv
+        record = remote_state()
+        if host == "control":
+            assert json.loads(marker.read_text())["args"] == ["deploy", "-d", "staging"]
+            assert "absent" in api["verification_reason"](record, dict(ok=True, now=record["finishedAt"], apps=[staging]))
+            assert api["verification_reason"](record, dict(ok=True, now=record["finishedAt"], apps=[remote_app])) == ""
+        else:
+            assert not marker.exists() and "check the app before deploying again" in record["reason"]
+        (runtime / "omarchy-kamal" / (remote_key + ".json")).unlink()
+    for bad_name in ("-oProxyCommand=x", "a b", "x;id"):
+        try:
+            api["snapshot"](dict(app, remote=bad_name))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unsafe remote was accepted")
+    print("ok - a control host runs the deploy; a lost connection is a failure, not a result", flush=True)
 
     launch("fail")
     wait_for(lambda: state()["phase"] == "failed")

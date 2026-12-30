@@ -27,7 +27,7 @@ function sanitize(value) {
 }
 
 function emptyStatus() {
-  return { ok: false, error: "", configured: false, configPath: "", now: 0, didFetch: false, apps: [] }
+  return { ok: false, error: "", configured: false, configPath: "", now: 0, didFetch: false, remote: "", apps: [] }
 }
 
 function sanitizeApp(app) {
@@ -36,6 +36,7 @@ function sanitizeApp(app) {
   app.repo = sanitize(app.repo)
   app.branch = sanitize(app.branch)
   app.destination = sanitize(app.destination)
+  app.remote = sanitize(app.remote)
   app.service = sanitize(app.service)
   app.url = sanitize(app.url)
   app.host = sanitize(app.host)
@@ -88,6 +89,7 @@ function parseStatus(raw) {
     status.configPath = sanitize(parsed.configPath)
     status.now = Number(parsed.now || 0)
     status.didFetch = parsed.didFetch === true
+    status.remote = sanitize(parsed.remote)
     status.apps = (Array.isArray(parsed.apps) ? parsed.apps : []).map(sanitizeApp)
     return status
   } catch (e) {
@@ -354,7 +356,7 @@ function fetchAgeText(status) {
     if (f > newest) newest = f
   })
   if (newest <= 0) return ""
-  return "origin as of " + relativeAge(status.now - newest)
+  return (status.remote ? "on " + status.remote + " · " : "") + "origin as of " + relativeAge(status.now - newest)
 }
 
 // ------------------------------------------------------------- navigation
@@ -422,7 +424,19 @@ function destinationFlag(app) {
 
 // One repository can hold several deployments, one per destination.
 function deploymentKey(item) {
-  return item.repo + "\u0000" + (item.destination || "")
+  return item.repo + "\u0000" + (item.destination || "") + "\u0000" + (item.remote || "")
+}
+
+// The same command, on the machine that holds the checkout. A non-interactive
+// ssh command reads no profile, so the version managers' shim directories are
+// added for it. Everything inside the single quotes is a constant or has passed
+// isSafePath or destinationFlag, neither of which lets a quote through.
+function onRemote(app, command) {
+  var remote = String(app.remote || "")
+  if (remote === "") return command
+  if (!/^[A-Za-z0-9._@%+:][A-Za-z0-9._@%+:-]*$/.test(remote)) return ""
+  return "ssh -t -- " + remote
+    + " 'PATH=\"$HOME/.local/share/mise/shims:$HOME/.rbenv/shims:$HOME/.asdf/shims:$PATH\"; " + command + "'"
 }
 
 // THE WHOLE DEPLOY, in the one shape that is safe to run unattended:
@@ -439,12 +453,13 @@ function deployCommandFor(app) {
   if (!isSafePath(app.repo) || !isSafePath(app.env)) return ""
   var flag = destinationFlag(app)
   if (flag === null) return ""
-  return "cd " + app.repo + " && set -a && . " + app.env + " && set +a && kamal deploy" + flag
+  return onRemote(app, "cd " + app.repo + " && set -a && . " + app.env + " && set +a && kamal deploy" + flag)
 }
 
 function deployBlockReason(app) {
   if (!app || !isSafePath(app.repo) || !isSafePath(app.env)) return "No valid repo and env file configured"
   if (app.configError) return app.configError
+  if (onRemote(app, "x") === "") return "Invalid remote"
   if (destinationFlag(app) === null) return "Invalid destination name"
   if (!app.local || !/^[0-9a-f]{40}$/.test(app.local.headSha || "")) return "Current checkout revision is unknown; refresh first"
   if (!secretsReady(app)) return secretsText(app) || "Secrets check did not complete; refresh first"
@@ -459,6 +474,10 @@ function deployPreview(app) {
     "Checkout: " + (local.currentBranch || "detached HEAD") + " · " + local.headShort,
     local.headSubject || ""]
   if (app.destination) lines.push("Destination: " + app.destination)
+  if (app.remote) lines.push("Runs on: " + app.remote)
+  if (Number(local.checkoutBehind) > 0) {
+    lines.push("OLD CHECKOUT: it lacks " + local.checkoutBehind + " commit(s) already on origin/" + app.branch + ". Pull first to include them.")
+  }
   if (local.currentBranch !== app.branch) lines.push("Checkout differs from tracked branch " + app.branch + ".")
   if (Number(local.toDeploy) >= 0 && Number(local.removed) >= 0) {
     lines.push(local.toDeploy + " added commit(s), " + local.removed + " removed commit(s) versus the running revision.")
@@ -476,7 +495,7 @@ function logsCommandFor(app) {
   if (!isSafePath(app.repo) || !isSafePath(app.env)) return ""
   var flag = destinationFlag(app)
   if (flag === null) return ""
-  return "cd " + app.repo + " && set -a && . " + app.env + " && set +a && kamal app logs -f" + flag
+  return onRemote(app, "cd " + app.repo + " && set -a && . " + app.env + " && set +a && kamal app logs -f" + flag)
 }
 
 function deploymentActive(deployment) {

@@ -64,6 +64,13 @@ servers:
 import json, pathlib, sys
 root = pathlib.Path({str(work)!r})
 host = sys.argv[-2]
+if host == 'control':
+    # Stands in for sshd: hand the one command string to a shell, stdin attached.
+    import os
+    os.environ['TMPDIR'] = str(root / 'far')
+    os.execv('/bin/sh', ['sh', '-c', sys.argv[-1]])
+if host == 'unreachable':
+    print('ssh: no route to host', file=sys.stderr); sys.exit(255)
 with (root / 'calls').open('a') as f: f.write(host + '\\n')
 (root / 'remote').write_text(sys.argv[-1])
 result = json.loads((root / 'responses').read_text())[host]
@@ -138,6 +145,39 @@ sys.exit(result.get('rc', 0))
     assert app["local"]["currentBranch"] == ""
     assert app["local"]["toDeploy"] == 0 and app["local"]["removed"] == 1
     print("ok - detached checkout and backward deployment show removed commits")
+
+    # --- a control host: the same check, run from the far side
+    (work / "far").mkdir()
+    env.write_text("TOKEN=fixture\n")
+    env.chmod(0o600)
+    apps = [{"name": "Fixture", "repo": str(repo), "env": str(env)}]
+
+    def poll_raw(remote):
+        config.write_text(json.dumps({"remote": remote, "apps": apps}))
+        (work / "calls").write_text("")
+        return json.loads(run("/usr/bin/bash", str(bindir / "omarchy-kamal-status"), str(config), "0", timeout=25))
+
+    expected = poll(healthy)
+    result = poll_raw("control")
+    assert result["ok"] and result["remote"] == "control" and result["configPath"] == str(config), result
+    remote_app = result["apps"][0]
+    assert remote_app.pop("remote") == "control"
+    for each in (expected, remote_app):
+        each["health"].pop("latencyMs")
+    assert remote_app == expected
+    assert expected["local"]["checkoutBehind"] == 2
+    assert sorted((work / "calls").read_text().splitlines()) == sorted(healthy)
+    assert not list((work / "far").iterdir()), "the remote scratch directory was left behind"
+    print("ok - a control host returns the same report and keeps no files")
+
+    result = poll_raw("unreachable")
+    assert not result["ok"] and "no route to host" in result["error"], result
+    for bad in ("-oProxyCommand=x", "a b", "a;b", "$(id)"):
+        result = poll_raw(bad)
+        assert not result["ok"] and "refusing a remote" in result["error"], result
+        assert (work / "calls").read_text() == ""
+    config.write_text(json.dumps({"apps": apps}))
+    print("ok - an unreachable control host is an error and unsafe names are never contacted")
 
     # --- destinations: merged config, filtered containers, both secrets files
     assert "label=destination" not in (work / "remote").read_text()

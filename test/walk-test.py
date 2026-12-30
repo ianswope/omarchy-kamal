@@ -7,8 +7,10 @@ plants something on the way to a file whose leaf is a perfectly ordinary
 regular file owned by the right user, and asserts the reader refuses anyway.
 """
 
+import grp
 import json
 import os
+import pwd
 import shutil
 import stat
 import subprocess
@@ -99,6 +101,30 @@ def main():
             fh.write(CONFIG)
         c.refuses(os.path.join(loose, "kamal.json"),
                   "a world-writable non-sticky parent is refused")
+
+        # Group-writable is refused for a group anyone else could be in, and
+        # accepted for a private group that holds this user and nobody else.
+        shared = os.path.join(root, "shared")
+        os.makedirs(shared)
+        with open(os.path.join(shared, "kamal.json"), "w") as fh:
+            fh.write(CONFIG)
+        me = pwd.getpwuid(os.getuid())
+        others = [g for g in os.getgroups() if g != me.pw_gid]
+        if others:
+            os.chown(shared, -1, others[0])
+            os.chmod(shared, 0o775)
+            c.refuses(os.path.join(shared, "kamal.json"),
+                      "a parent writable by a shared group is refused")
+        alone = (not set(grp.getgrgid(me.pw_gid).gr_mem) - {me.pw_name}
+                 and [u.pw_name for u in pwd.getpwall() if u.pw_gid == me.pw_gid] == [me.pw_name])
+        os.chown(shared, -1, me.pw_gid)
+        os.chmod(shared, 0o775)
+        (c.accepts if alone else c.refuses)(
+            os.path.join(shared, "kamal.json"),
+            "a parent writable by our own primary group is %s" % ("accepted: it is private" if alone else "refused: it is shared"))
+        os.chmod(shared, 0o777)
+        c.refuses(os.path.join(shared, "kamal.json"),
+                  "a private group does not excuse a world-writable parent")
 
         # Sticky, though, is fine: only an entry's owner may replace it, which
         # is what /tmp is and what this test is running inside.

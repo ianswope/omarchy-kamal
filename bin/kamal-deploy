@@ -27,6 +27,7 @@ MAX_RECORD = 65536
 MAX_INPUT = 1048576
 MAX_APPS = 100
 TERMINAL = "/usr/bin/omarchy-launch-floating-terminal-with-presentation"
+SSH = "/usr/bin/ssh"
 SCRIPT = str(Path(__file__).absolute())
 
 
@@ -183,6 +184,7 @@ def verification_reason(record, status):
     if not status.get("ok") or status.get("now", 0) < record["finishedAt"]:
         return "Waiting for a fresh status check after deployment"
     app = next((a for a in status.get("apps", []) if a.get("repo") == record["repo"]
+                and (a.get("remote") or "") == record.get("remote", "")
                 and (a.get("destination") or "") == record.get("destination", "")), None)
     if app is None:
         return "App is absent from the current status check"
@@ -221,6 +223,9 @@ def snapshot(app):
     destination = app.get("destination") or ""
     if destination and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", destination):
         raise ValueError("invalid destination name")
+    remote = app.get("remote") or ""
+    if remote and not re.fullmatch(r"[A-Za-z0-9._@%+:][A-Za-z0-9._@%+:-]*", remote):
+        raise ValueError("invalid remote")
     sha = app.get("local", {}).get("headSha", "")
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("confirmed revision is missing")
@@ -230,7 +235,9 @@ def snapshot(app):
     # Kamal locks per destination, and staging and production are separate
     # deployments of one repository, so each has its own record and lease.
     identity = repo + ("\0" + destination if destination else "")
-    return dict(key=hashlib.sha256(identity.encode()).hexdigest(), destination=destination, token=secrets.token_hex(16),
+    if remote:
+        identity += "\0\0" + remote
+    return dict(key=hashlib.sha256(identity.encode()).hexdigest(), destination=destination, remote=remote, token=secrets.token_hex(16),
                 repo=repo, env=env, sha=sha, name=str(app.get("name", ""))[:200],
                 phase="launching", startedAt=time.time(), exitCode=None, reason="",
                 expected=dict(targets=targets(app), deployHosts=sorted(app.get("deployHosts", [])),
@@ -238,7 +245,7 @@ def snapshot(app):
 
 
 def public(record):
-    return {k: record.get(k) for k in ("repo", "destination", "name", "sha", "phase", "reason", "exitCode", "startedAt", "finishedAt")}
+    return {k: record.get(k) for k in ("repo", "destination", "remote", "name", "sha", "phase", "reason", "exitCode", "startedAt", "finishedAt")}
 
 
 def start(app):
@@ -271,6 +278,23 @@ DEPLOY_COMMAND = '''cd -- "$1" && set -a && . "$2" && set +a && {
 }'''
 
 
+# A non-interactive ssh command reads no profile, so a version manager's kamal
+# is not on PATH there. These are the shim directories mise, rbenv and asdf use.
+REMOTE_PATH = 'PATH="$HOME/.local/share/mise/shims:$HOME/.rbenv/shims:$HOME/.asdf/shims:$PATH"\n'
+
+
+def deploy_argv(record):
+    values = ["kamal-deploy", record["repo"], record["env"], record["sha"], record.get("destination", "")]
+    remote = record.get("remote", "")
+    if not remote:
+        return ["/usr/bin/bash", "-c", DEPLOY_COMMAND, *values]
+    # -tt: the remote command gets a terminal, so ending the connection hangs
+    # it up instead of leaving a deployment running with nobody watching.
+    return [SSH, "-tt", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=8", "--", remote,
+            shlex.join(["/usr/bin/bash", "-c", REMOTE_PATH + DEPLOY_COMMAND, *values])]
+
+
 def run_deployment(key, token):
     with Store() as store:
         record = store.get(key)
@@ -292,10 +316,7 @@ def run_deployment(key, token):
     for signum in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, on_signal)
     try:
-        child = subprocess.Popen(["/usr/bin/bash", "-c", DEPLOY_COMMAND, "kamal-deploy",
-                                  record["repo"], record["env"], record["sha"],
-                                  record.get("destination", "")], start_new_session=True,
-                                 pass_fds=(lease,))
+        child = subprocess.Popen(deploy_argv(record), start_new_session=True, pass_fds=(lease,))
         while child.poll() is None:
             if interrupted:
                 with contextlib.suppress(ProcessLookupError):
@@ -316,10 +337,14 @@ def run_deployment(key, token):
     except OSError:
         rc = 127
     finished = math.ceil(time.time())
+    failure = f"Deployment command exited {rc}"
+    if record.get("remote") and rc == 255:
+        # ssh's own code: the command may have been part way through.
+        failure = f"No connection to {record['remote']}, or it was lost; check the app before deploying again"
     with Store() as store:
         record.update(exitCode=rc, finishedAt=finished, verifyUntil=finished + VERIFY_SECONDS,
                       phase="interrupted" if interrupted or rc < 0 else "verifying" if rc == 0 else "failed",
-                      reason="Deployment interrupted" if interrupted else "Waiting for verification" if rc == 0 else f"Deployment command exited {rc}")
+                      reason="Deployment interrupted" if interrupted else "Waiting for verification" if rc == 0 else failure)
         store.put(record)
     os.close(lease)
     return rc if rc >= 0 else 128 - rc
