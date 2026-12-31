@@ -124,4 +124,7 @@ assert.equal(model.activeText({}), '');
 console.log('ok - a row offers named actions, and the running app is named');
 
 assert.match(model.deployBlockReason({...app, local: {...app.local, fingerprint: ''}}), /could not be recorded/);
+assert.equal(model.deployBlockReason({...app, local: {...app.local, fingerprint: '', fingerprintError: 'config/shared links to a directory'}}),
+  'A deploy cannot confirm this checkout: config/shared links to a directory');
+assert.equal(model.parseStatus(JSON.stringify({ok: true, apps: [{local: {fingerprintError: '<b>x</b>'}}]})).apps[0].local.fingerprintError, 'bx/b');
 console.log('ok - a deploy needs a record of the settings it was confirmed with');

@@ -65,6 +65,7 @@ function sanitizeApp(app) {
     app.local.originShort = sanitize(app.local.originShort)
     app.local.headShort = sanitize(app.local.headShort)
     app.local.error = sanitize(app.local.error)
+    app.local.fingerprintError = sanitize(app.local.fingerprintError)
     app.local.currentBranch = sanitize(app.local.currentBranch)
     app.local.headSubject = sanitize(app.local.headSubject)
   }
@@ -462,6 +463,7 @@ function deployBlockReason(app) {
   if (onRemote(app, "x") === "") return "Invalid remote"
   if (destinationFlag(app) === null) return "Invalid destination name"
   if (!app.local || !/^[0-9a-f]{40}$/.test(app.local.headSha || "")) return "Current checkout revision is unknown; refresh first"
+  if (app.local.fingerprintError) return "A deploy cannot confirm this checkout: " + app.local.fingerprintError
   if (!/^[0-9a-f]{64}$/.test(app.local.fingerprint || "")) return "Deployment settings could not be recorded; refresh first"
   if (!secretsReady(app)) return secretsText(app) || "Secrets check did not complete; refresh first"
   return ""

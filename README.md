@@ -102,6 +102,7 @@ Those files must not bring in others that the fingerprint does not cover, so a d
 * **The env file** may only assign values: `NAME=value`, with or without `export` and quotes, and references to names it has already defined. A line that sources a file, runs a command or uses `$(...)` blocks the deploy. So does a variable that makes a shell or interpreter load a file, such as `BASH_ENV` or `RUBYOPT`.
 * **`.kamal/secrets`** may read files under `config/` and `.kamal/`, as in `$(cat config/master.key)`, and may ask a credential store, as in `$(gh auth token)` or `$(op read ...)`. Reading a file anywhere else blocks the deploy.
 * **ERB in `deploy.yml`** may only be `ENV["NAME"]` or `ENV.fetch("NAME")`, and the env file must define that name.
+* **Links to directories** are refused anywhere under `config/` and `.kamal/`, for those two directories themselves, and among the paths Git reports as changed or untracked. The files behind one could change unseen. A link to a file is fine: the file it reaches is part of the fingerprint. An untracked nested repository or a changed submodule is refused for the same reason, since Git reports it as a single path. So is anything that is not a regular file. The panel names the path.
 
 What a credential store answers is not part of the confirmation. The command that asks is.
 

@@ -14,7 +14,13 @@ times. No file is opened, so the digest holds nothing derived from a secret.
 Writing, replacing or renaming a file always moves its change time, which
 cannot be set by hand.
 
-Prints nothing and exits 1 when it cannot see everything.
+Everything must be a file it can stat. A link to a file is covered, because the
+file it reaches is recorded too. A link to a directory, a nested repository or a
+changed submodule is one entry that stands for files not listed here, so it is
+refused, as is a device, pipe or socket.
+
+Exits 1 when it cannot see everything, printing `refused: <why>` if the reason
+is one of those, and nothing otherwise. Neither can pass for a digest.
 """
 import hashlib
 import os
@@ -27,6 +33,10 @@ MAX_ENTRIES = 20000
 MAX_STATUS = 4 * 1024 * 1024
 
 
+class Refused(Exception):
+    pass
+
+
 def main():
     repo, env = sys.argv[1:3]
     digest = hashlib.sha256()
@@ -37,7 +47,11 @@ def main():
             raw = field if isinstance(field, bytes) else str(field).encode()
             digest.update(b"%d:" % len(raw) + raw)
 
-    def add_path(path):
+    def refuse(path, why):
+        shown = os.fsdecode(os.path.relpath(path, root))
+        raise Refused("%s %s" % ("".join(c if c.isprintable() else "?" for c in shown)[:120], why))
+
+    def add_path(path, directory_ok=False):
         nonlocal count
         count += 1
         if count > MAX_ENTRIES:
@@ -50,6 +64,13 @@ def main():
             except FileNotFoundError:
                 add("absent")
                 continue
+            if stat.S_ISDIR(info.st_mode):
+                if os.path.islink(path.rstrip(b"/")):
+                    refuse(path, "links to a directory")
+                if not directory_ok:
+                    refuse(path, "is a nested repository or changed submodule")
+            elif not stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                refuse(path, "is not a regular file")
             add(info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
                 "" if stat.S_ISDIR(info.st_mode) else info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
@@ -60,18 +81,19 @@ def main():
     add_path(os.fsencode(env))
     for top in (b"config", b".kamal"):
         base = os.path.join(root, top)
-        add_path(base)
+        add_path(base, directory_ok=True)
         if not os.path.isdir(base):
             continue
         for directory, names, files in os.walk(base, onerror=failed):
             names.sort()
             for name in sorted(names + files):
-                add_path(os.path.join(directory, name))
+                add_path(os.path.join(directory, name), directory_ok=True)
 
     # A replaced environment, so that this answers the same way before and after
     # the env file has been loaded into the shell that runs it.
     process = subprocess.Popen(
-        ["/usr/bin/git", "-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        ["/usr/bin/git", "-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+         "--ignore-submodules=none"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0",
              "HOME": pwd.getpwuid(os.getuid()).pw_dir})
@@ -95,5 +117,8 @@ def main():
 
 try:
     main()
+except Refused as reason:
+    print("refused: %s" % reason)
+    sys.exit(1)
 except (OSError, ValueError):
     sys.exit(1)

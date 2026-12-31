@@ -399,9 +399,10 @@ probe_app() {
   # --- what a deploy would depend on, beyond the commit ---------------------
   # Taken BEFORE any of it is read, so a change during this check makes the
   # deploy refuse rather than slip in between the reading and the record.
-  local fingerprint=""
+  local fingerprint="" fingerprint_err=""
   if [[ $repo == /* && $envfile == /* ]] && path_is_safe "$repo" && path_is_safe "$envfile"; then
     fingerprint=$("$TIMEOUT" --foreground -k 2 15 "$PYTHON" -I "$HERE/kamal-fingerprint" "$repo" "$envfile" 2>/dev/null)
+    [[ $fingerprint == "refused: "* ]] && fingerprint_err="${fingerprint#refused: }"
     [[ $fingerprint =~ ^[0-9a-f]{64}$ ]] || fingerprint=""
   fi
 
@@ -620,7 +621,7 @@ probe_app() {
     --argjson hosts "$hosts_json" --argjson deployHosts "$deploy_hosts" --argjson versions "$versions_json" \
     --arg currentBranch "$current_branch" --arg headSubject "$head_subject" \
     --argjson toDeploy "$to_deploy" --argjson removed "$removed" \
-    --argjson checkoutBehind "$checkout_behind" --arg fingerprint "$fingerprint" \
+    --argjson checkoutBehind "$checkout_behind" --arg fingerprint "$fingerprint" --arg fingerprintErr "$fingerprint_err" \
     --arg host "$host" --arg envfile "$envfile" --arg cfgErr "$cfg_err" \
     --argjson hChecked "$h_checked" --argjson hCode "$(int_or "$h_code" 0)" \
     --argjson hMs "$(int_or "$h_ms" 0)" --arg hErr "$h_err" \
@@ -643,6 +644,7 @@ probe_app() {
               headSha: $headSha, headShort: ($headSha | .[0:7]),
               currentBranch: $currentBranch, headSubject: $headSubject,
               toDeploy: $toDeploy, removed: $removed, checkoutBehind: $checkoutBehind, fingerprint: $fingerprint,
+              fingerprintError: $fingerprintErr,
               behind: $behind, unpushed: $unpushed, dirty: $dirty,
               fetchedAt: $fetched, error: $lErr},
       secrets: {checked: $sChecked, missing: $sMissing, mode: $sMode,

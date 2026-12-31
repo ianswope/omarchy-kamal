@@ -228,6 +228,12 @@ proxy:
     assert poll(host)["secrets"]["missing"] == ["FROM_SESSION"]
     (repo / "config/deploy.yml").write_text(base_yml)
     assert poll(host)["secrets"] == dict(checked=True, missing=[], mode="600", literals=0, error="")
+    assert poll(host)["local"]["fingerprintError"] == ""
+    (repo / "config/shared").symlink_to(work / "far")
+    linked = poll(host)
+    assert linked["local"]["fingerprint"] == "" and linked["deployed"]["sha"] == base
+    assert linked["local"]["fingerprintError"] == "config/shared links to a directory", linked["local"]
+    (repo / "config/shared").unlink()
     print("ok - inputs a deploy cannot confirm block it while monitoring carries on")
 
     configure("absent")

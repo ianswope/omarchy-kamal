@@ -254,8 +254,18 @@ os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {{'HOME': {str(far)!r}, 'PATH':
     (repo / ".kamal/secrets").write_text("TOKEN=$TOKEN\n")
     (repo / "Dockerfile").write_text("FROM one\n")
     (repo / "log").mkdir()
+    outside = root / "outside"
+    outside.mkdir()
+    (outside / "key").write_text("one two")
+    (repo / "config/linked.key").symlink_to(outside / "key")
+    (repo / "config/shared").mkdir()
+    (repo / "config/shared/key").write_text("one two")
     env.write_text("TOKEN=fixture-credential-do-not-store\n")
     sourced = root / "sourced"
+
+    def link_directory():
+        shutil.rmtree(repo / "config/shared")
+        (repo / "config/shared").symlink_to(outside)
 
     def same_size(path):
         """Same length and same modification time: only the change time tells."""
@@ -274,6 +284,8 @@ os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {{'HOME': {str(far)!r}, 'PATH':
         "destination config edited": lambda: (repo / "config/deploy.staging.yml").write_text("servers: [b]\n"),
         "secrets edited in place": lambda: same_size(repo / ".kamal/secrets"),
         "ignored master.key edited": lambda: same_size(repo / "config/master.key"),
+        "file behind a link edited": lambda: same_size(outside / "key"),
+        "directory swapped for a link": link_directory,
         "hook added": lambda: (repo / ".kamal/pre-deploy").write_text("#!/bin/sh\n"),
         "working tree edited": lambda: (repo / "Dockerfile").write_text("FROM two\n"),
     }
@@ -294,6 +306,8 @@ os.execve('/bin/sh', ['sh', '-c', sys.argv[-1]], {{'HOME': {str(far)!r}, 'PATH':
         assert "nothing deployed" in record["reason"] and not marker.exists(), label
         assert not sourced.exists(), "a changed env file was run"
         (runtime / "omarchy-kamal" / (target_key + ".json")).unlink()
+        if (repo / "config/shared").is_symlink():
+            (repo / "config/shared").unlink()  # or every later check is refused
     # An env file that changes the settings while it is being loaded.
     env.write_text(f"TOKEN=fixture-credential-do-not-store\necho 'service: z' > {repo}/config/deploy.yml\n")
     marker.unlink(missing_ok=True)

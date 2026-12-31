@@ -16,6 +16,7 @@ run "multi-host monitoring and checkout comparisons" /usr/bin/python3 -I "$HERE/
 run "panel policy and deployment presentation" node "$HERE/model-test.cjs"
 run "deployment lifecycle and verification" /usr/bin/python3 -I "$HERE/deployment-test.py"
 run "deployment inputs the fingerprint cannot cover" /usr/bin/python3 -I "$HERE/inputs-test.py"
+run "the fingerprint covers what it stands for" /usr/bin/python3 -I "$HERE/fingerprint-test.py"
 printf '\n'
 [[ $fails -eq 0 ]] && { echo "ALL SUITES PASSED"; exit 0; }
 echo "$fails SUITE(S) FAILED"; exit 1
